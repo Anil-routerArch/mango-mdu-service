@@ -21,22 +21,34 @@ type fakePropertyProv struct {
 	treeCalls      int
 	inventoryCalls int
 	delay          time.Duration
+	inventoryDelay time.Duration
 }
 
-func (f *fakePropertyProv) GetPropertyTree(context.Context, string, string, string) (*models.OWProvTreeNode, error) {
+func (f *fakePropertyProv) GetPropertyTree(ctx context.Context, _ string, _ string, _ string) (*models.OWProvTreeNode, error) {
 	f.mu.Lock()
 	f.treeCalls++
 	f.mu.Unlock()
 	if f.delay > 0 {
-		time.Sleep(f.delay)
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return f.tree, nil
 }
 
-func (f *fakePropertyProv) GetInventoryForScope(_ context.Context, entityID, venueID, _, _, _ string) ([]models.InventoryTag, error) {
+func (f *fakePropertyProv) GetInventoryForScope(ctx context.Context, entityID, venueID, _, _, _ string) ([]models.InventoryTag, error) {
 	f.mu.Lock()
 	f.inventoryCalls++
 	f.mu.Unlock()
+	if f.inventoryDelay > 0 {
+		select {
+		case <-time.After(f.inventoryDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	key := "entity:" + entityID
 	if venueID != "" {
 		key = "venue:" + venueID
@@ -57,7 +69,7 @@ type fakePropertyGW struct {
 	delay       time.Duration
 }
 
-func (f *fakePropertyGW) GetDevicesStatus(context.Context, []string, string, string, string) ([]models.GatewayDeviceStatus, error) {
+func (f *fakePropertyGW) GetDevicesStatus(ctx context.Context, _ []string, _ string, _ string, _ string) ([]models.GatewayDeviceStatus, error) {
 	f.mu.Lock()
 	f.calls++
 	f.inFlight++
@@ -71,7 +83,11 @@ func (f *fakePropertyGW) GetDevicesStatus(context.Context, []string, string, str
 		f.mu.Unlock()
 	}()
 	if f.delay > 0 {
-		time.Sleep(f.delay)
+		select {
+		case <-time.After(f.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return append([]models.GatewayDeviceStatus(nil), f.statuses...), f.err
 }
@@ -345,6 +361,60 @@ func TestScopedDevicesRejectsIncompleteInventory(t *testing.T) {
 	}
 }
 
+func TestOperationalSnapshotInventoryDeadlineFailsClosedAndIsNotCached(t *testing.T) {
+	if propertyAggregationTimeout != 10*time.Second {
+		t.Fatalf("expected a 10-second aggregation timeout, got %s", propertyAggregationTimeout)
+	}
+
+	prov := &fakePropertyProv{
+		tree:           &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory:      map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+		inventoryDelay: time.Second,
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	result, err := service.GetPortfolio(ctx, "deadline-token", "req", "corr")
+	if err == nil || result != nil {
+		t.Fatalf("incomplete inventory must fail closed, result=%+v err=%v", result, err)
+	}
+	if time.Since(started) > 500*time.Millisecond {
+		t.Fatalf("aggregation did not honor the caller deadline")
+	}
+
+	impl := service.(*propertyService)
+	cacheKey := principalCacheKey("deadline-token") + ":portfolio"
+	impl.cacheMu.RLock()
+	cached := impl.snapshots[cacheKey]
+	impl.cacheMu.RUnlock()
+	if cached != nil {
+		t.Fatal("incomplete inventory snapshot must not be cached")
+	}
+}
+
+func TestOperationalSnapshotStatusDeadlineReturnsPartialUnknownData(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{delay: time.Second})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+
+	result, err := service.GetPortfolio(ctx, "status-deadline-token", "req", "corr")
+	if err != nil {
+		t.Fatalf("status timeout should return a partial snapshot: %v", err)
+	}
+	if result.DataQuality.State != "partial" || !result.DataQuality.Partial {
+		t.Fatalf("expected partial data quality, got %+v", result.DataQuality)
+	}
+	if result.Summary.TotalDevices != 1 || result.Summary.UnknownDevices != 1 {
+		t.Fatalf("missing timed-out status must remain Unknown: %+v", result.Summary)
+	}
+}
+
 func TestOperationalSnapshotIsReusedAcrossPropertyEndpoints(t *testing.T) {
 	prov := &fakePropertyProv{
 		tree: &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
@@ -499,6 +569,119 @@ func TestKafkaStatusPatchesDoNotOverwriteAbsentFields(t *testing.T) {
 	}
 	if result.Nodes[0].Devices[0].Sanity != nil {
 		t.Fatalf("healthcheck without sanity must clear the cached measurement: %+v", result.Nodes[0].Devices[0])
+	}
+}
+
+func TestKafkaConnectionRecoversAuthorizedUnknownDevice(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	ctx := context.Background()
+
+	result, err := service.GetMap(ctx, "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "unknown" {
+		t.Fatalf("expected missing OWGW status to be Unknown, got %q", got)
+	}
+
+	connected := true
+	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "192.0.2.10")
+	result, err = service.GetMap(ctx, "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "online" {
+		t.Fatalf("expected connection event to recover Online availability, got %q", got)
+	}
+
+	connected = false
+	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+	result, err = service.GetMap(ctx, "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "offline" {
+		t.Fatalf("expected disconnection event to recover Offline availability, got %q", got)
+	}
+}
+
+func TestKafkaNonConnectionEventCannotInitializeAvailabilityOrUnauthorizedDevice(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	ctx := context.Background()
+	if _, err := service.GetMap(ctx, "token", "req", "corr"); err != nil {
+		t.Fatal(err)
+	}
+
+	sanity := 42.0
+	service.UpdateDeviceStatus("healthcheck", "aa", nil, &sanity, "")
+	service.UpdateDeviceStatus("state", "aa", nil, nil, "192.0.2.10")
+	unauthorizedConnected := true
+	service.UpdateDeviceStatus("connection", "bb", &unauthorizedConnected, nil, "")
+
+	result, err := service.GetMap(ctx, "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "unknown" {
+		t.Fatalf("non-connection fields must not initialize availability, got %q", got)
+	}
+	impl := service.(*propertyService)
+	cacheKey := principalCacheKey("token") + ":portfolio"
+	impl.cacheMu.RLock()
+	_, unauthorizedAdded := impl.snapshots[cacheKey].statuses["bb"]
+	impl.cacheMu.RUnlock()
+	if unauthorizedAdded {
+		t.Fatal("Kafka event added a Device outside the snapshot's authorized inventory")
+	}
+}
+
+func TestRecentKafkaConnectionRecoversMissingStatusDuringSnapshotRefresh(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	connected := true
+	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+
+	result, err := service.GetMap(context.Background(), "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "online" {
+		t.Fatalf("recent connection patch did not recover missing refreshed status: %q", got)
+	}
+}
+
+func TestExpiredKafkaConnectionDoesNotRecoverMissingStatus(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	connected := true
+	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+	impl := service.(*propertyService)
+	impl.cacheMu.Lock()
+	patch := impl.livePatches["aa"]
+	patch.connectedAt = time.Now().Add(-propertyCacheTTL - time.Second)
+	impl.livePatches["aa"] = patch
+	impl.cacheMu.Unlock()
+
+	result, err := service.GetMap(context.Background(), "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "unknown" {
+		t.Fatalf("expired connection patch must leave missing status Unknown, got %q", got)
 	}
 }
 

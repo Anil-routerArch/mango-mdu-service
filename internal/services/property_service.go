@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	propertyStatusBatchSize = 100
-	propertyOWGWConcurrency = 6
-	propertyCacheTTL        = 30 * time.Second
-	propertyMaxStaleAge     = 120 * time.Second
-	propertyMaxSnapshots    = 16
+	propertyStatusBatchSize    = 100
+	propertyOWGWConcurrency    = 6
+	propertyCacheTTL           = 30 * time.Second
+	propertyMaxStaleAge        = 120 * time.Second
+	propertyMaxSnapshots       = 16
+	propertyAggregationTimeout = 10 * time.Second
 )
 
 // PropertyService provides normalized hierarchy and current-snapshot reads for
@@ -331,12 +332,13 @@ enqueueLoop:
 }
 
 type operationalSnapshot struct {
-	nodes        []models.PropertyTreeNode
-	inventory    map[string]models.InventoryTag
-	statuses     map[string]models.GatewayDeviceStatus
-	statusErrors []models.DataQualityError
-	fetchedAt    time.Time
-	fingerprint  string
+	nodes          []models.PropertyTreeNode
+	inventory      map[string]models.InventoryTag
+	statuses       map[string]models.GatewayDeviceStatus
+	statusErrors   []models.DataQualityError
+	refreshStarted time.Time
+	fetchedAt      time.Time
+	fingerprint    string
 }
 
 type deviceStatusPatch struct {
@@ -377,12 +379,13 @@ func operationalSnapshotView(snapshot *operationalSnapshot) *operationalSnapshot
 		return nil
 	}
 	return &operationalSnapshot{
-		nodes:        snapshot.nodes,
-		inventory:    snapshot.inventory,
-		statuses:     snapshot.statuses,
-		statusErrors: append([]models.DataQualityError(nil), snapshot.statusErrors...),
-		fetchedAt:    snapshot.fetchedAt,
-		fingerprint:  snapshot.fingerprint,
+		nodes:          snapshot.nodes,
+		inventory:      snapshot.inventory,
+		statuses:       snapshot.statuses,
+		statusErrors:   append([]models.DataQualityError(nil), snapshot.statusErrors...),
+		refreshStarted: snapshot.refreshStarted,
+		fetchedAt:      snapshot.fetchedAt,
+		fingerprint:    snapshot.fingerprint,
 	}
 }
 
@@ -423,6 +426,29 @@ func applyDeviceStatusPatch(status models.GatewayDeviceStatus, patch deviceStatu
 		status.IPAddress = patch.ipAddress
 	}
 	return status
+}
+
+// applyLivePatches merges factual Kafka fields into an OWGW status snapshot.
+// A missing status may only be initialized by a recent explicit connection or
+// disconnection event, and only for a Device in the caller-authorized inventory.
+func applyLivePatches(statuses map[string]models.GatewayDeviceStatus, inventory map[string]models.InventoryTag, patches map[string]deviceStatusPatch, refreshStarted, missingStatusCutoff time.Time) {
+	for norm, tag := range inventory {
+		patch, ok := patches[norm]
+		if !ok {
+			continue
+		}
+
+		status, exists := statuses[norm]
+		newerThan := refreshStarted
+		if !exists {
+			if patch.connected == nil || !patch.connectedAt.After(missingStatusCutoff) {
+				continue
+			}
+			status = models.GatewayDeviceStatus{SerialNumber: tag.SerialNumber}
+			newerThan = missingStatusCutoff
+		}
+		statuses[norm] = applyDeviceStatusPatch(status, patch, newerThan)
+	}
 }
 
 // Caller must hold cacheMu.
@@ -489,18 +515,30 @@ func (s *propertyService) UpdateDeviceStatus(eventType, serial string, connected
 	}
 	s.livePatches[norm] = patch
 	for _, snap := range s.snapshots {
-		if cur, ok := snap.statuses[norm]; ok {
-			nextStatuses := make(map[string]models.GatewayDeviceStatus, len(snap.statuses))
-			for key, value := range snap.statuses {
-				nextStatuses[key] = value
-			}
-			nextStatuses[norm] = applyDeviceStatusPatch(cur, eventPatch, time.Time{})
-			snap.statuses = nextStatuses
+		tag, authorized := snap.inventory[norm]
+		if !authorized {
+			continue
 		}
+		cur, exists := snap.statuses[norm]
+		if !exists {
+			if eventPatch.connected == nil {
+				continue
+			}
+			cur = models.GatewayDeviceStatus{SerialNumber: tag.SerialNumber}
+		}
+		nextStatuses := make(map[string]models.GatewayDeviceStatus, len(snap.statuses)+1)
+		for key, value := range snap.statuses {
+			nextStatuses[key] = value
+		}
+		nextStatuses[norm] = applyDeviceStatusPatch(cur, eventPatch, time.Time{})
+		snap.statuses = nextStatuses
 	}
 }
 
 func (s *propertyService) fetchOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
+	defer cancel()
+
 	refreshStarted := time.Now()
 	tree, err := s.GetTree(ctx, token, reqID, corrID)
 	if err != nil {
@@ -519,16 +557,12 @@ func (s *propertyService) fetchOperationalSnapshot(ctx context.Context, token, r
 	statuses, statusErrors := s.getStatuses(ctx, serials, token, reqID, corrID)
 
 	s.cacheMu.RLock()
-	for norm, status := range statuses {
-		if patch, ok := s.livePatches[norm]; ok {
-			statuses[norm] = applyDeviceStatusPatch(status, patch, refreshStarted)
-		}
-	}
+	applyLivePatches(statuses, inventory, s.livePatches, refreshStarted, time.Now().Add(-propertyCacheTTL))
 	s.cacheMu.RUnlock()
 
 	return &operationalSnapshot{
 		nodes: tree.Nodes, inventory: inventory, statuses: statuses,
-		statusErrors: statusErrors, fetchedAt: time.Now(), fingerprint: operationalFingerprint(tree.Nodes),
+		statusErrors: statusErrors, refreshStarted: refreshStarted, fetchedAt: time.Now(), fingerprint: operationalFingerprint(tree.Nodes),
 	}, nil
 }
 
@@ -539,6 +573,9 @@ func (s *propertyService) refreshAndStoreOperationalSnapshot(ctx context.Context
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
+	// Close the fetch/publish race: an event received after fetch applied its
+	// patches but before this lock was acquired must also reach the new snapshot.
+	applyLivePatches(refreshed.statuses, refreshed.inventory, s.livePatches, refreshed.refreshStarted, time.Now().Add(-propertyCacheTTL))
 	if current := s.snapshots[fullKey]; current != nil && current.fingerprint == refreshed.fingerprint && time.Since(current.fetchedAt) < propertyMaxStaleAge && len(current.statusErrors) == 0 && len(refreshed.statusErrors) > 0 {
 		return nil, fmt.Errorf("operational snapshot refresh was incomplete")
 	}
@@ -603,9 +640,7 @@ func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, req
 			reqIDClone := strings.Clone(reqID)
 			corrIDClone := strings.Clone(corrID)
 			_ = s.sfGroup.DoChan(fullKey, func() (any, error) {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				return s.refreshAndStoreOperationalSnapshot(bgCtx, tokenClone, reqIDClone, corrIDClone, fullKey)
+				return s.refreshAndStoreOperationalSnapshot(context.Background(), tokenClone, reqIDClone, corrIDClone, fullKey)
 			})
 			return out, "stale", nil
 		}
