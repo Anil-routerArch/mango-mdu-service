@@ -117,16 +117,19 @@ func (f *fakePropertyProv) GetAuthorizedInventory(ctx context.Context, token, _,
 type fakePropertyGW struct {
 	statuses    []models.GatewayDeviceStatus
 	err         error
+	errorsBySN  map[string]error
 	mu          sync.Mutex
 	calls       int
+	requests    [][]string
 	inFlight    int
 	maxInFlight int
 	delay       time.Duration
 }
 
-func (f *fakePropertyGW) GetDevicesStatus(ctx context.Context, _ []string, _ string, _ string, _ string) ([]models.GatewayDeviceStatus, error) {
+func (f *fakePropertyGW) GetDevicesStatus(ctx context.Context, serials []string, _ string, _ string, _ string) ([]models.GatewayDeviceStatus, error) {
 	f.mu.Lock()
 	f.calls++
+	f.requests = append(f.requests, append([]string(nil), serials...))
 	f.inFlight++
 	if f.inFlight > f.maxInFlight {
 		f.maxInFlight = f.inFlight
@@ -142,6 +145,11 @@ func (f *fakePropertyGW) GetDevicesStatus(ctx context.Context, _ []string, _ str
 		case <-time.After(f.delay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+	}
+	for _, serial := range serials {
+		if err := f.errorsBySN[normalizeSerial(serial)]; err != nil {
+			return nil, err
 		}
 	}
 	return append([]models.GatewayDeviceStatus(nil), f.statuses...), f.err
@@ -337,10 +345,12 @@ func TestScopedDevicesIncludesDescendantsAndFiltersBeforePagination(t *testing.T
 			"venue:venue-a":     {{SerialNumber: "bb", Name: "Suite AP", Venue: "venue-a"}},
 		},
 	}
-	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{
-		{SerialNumber: "aa", Connected: true},
-		{SerialNumber: "bb", Connected: false},
-	}}
+	gw := &fakePropertyGW{
+		statuses: []models.GatewayDeviceStatus{
+			{SerialNumber: "aa", Connected: true},
+			{SerialNumber: "bb", Connected: false},
+		},
+	}
 	service := NewPropertyService(prov, gw)
 
 	result, err := service.GetDevices(context.Background(), "property", "property-a", "token", "req", "corr", models.ScopedDevicesQuery{
@@ -514,6 +524,75 @@ func TestOperationalSnapshotIsReusedAcrossPropertyEndpoints(t *testing.T) {
 	gw.mu.Unlock()
 	if treeCalls != 1 || inventoryCalls != 1 || statusCalls != 1 {
 		t.Fatalf("expected one shared snapshot load, tree=%d inventory=%d status=%d", treeCalls, inventoryCalls, statusCalls)
+	}
+}
+
+func TestScopedSnapshotRequestsOnlySelectedScopeStatuses(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree: &models.OWProvTreeNode{
+			Type: "entity", Name: "Property A", UUID: "property-a",
+			Venues: []models.OWProvTreeNode{
+				{Type: "venue", Name: "Venue A", UUID: "venue-a"},
+				{Type: "venue", Name: "Venue B", UUID: "venue-b"},
+			},
+		},
+		inventory: map[string][]models.InventoryTag{
+			"venue:venue-a": {{SerialNumber: "aa", Name: "Venue A AP"}},
+			"venue:venue-b": {{SerialNumber: "bb", Name: "Venue B AP"}},
+		},
+	}
+	gw := &fakePropertyGW{
+		statuses: []models.GatewayDeviceStatus{
+			{SerialNumber: "aa", Connected: true},
+			{SerialNumber: "bb", Connected: false},
+		},
+		errorsBySN: map[string]error{"bb": errors.New("unrelated Venue B unavailable")},
+	}
+	service := NewPropertyService(prov, gw)
+
+	result, err := service.GetDevices(context.Background(), "venue", "venue-a", "token", "req", "corr", models.ScopedDevicesQuery{PageSize: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.TotalCount != 1 || len(result.Devices) != 1 || result.Devices[0].SerialNumber != "aa" {
+		t.Fatalf("unexpected scoped Devices response: %+v", result)
+	}
+	if result.DataQuality.State != "complete" || result.DataQuality.Partial {
+		t.Fatalf("unrelated scope failure contaminated selected scope quality: %+v", result.DataQuality)
+	}
+
+	gw.mu.Lock()
+	requests := append([][]string(nil), gw.requests...)
+	gw.mu.Unlock()
+	if len(requests) != 1 || len(requests[0]) != 1 || requests[0][0] != "aa" {
+		t.Fatalf("scoped request fetched unrelated Device statuses: %+v", requests)
+	}
+}
+
+func TestScopedSnapshotRejectsUnauthorizedScopeBeforeOWGW(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree: &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{
+			"entity:property-a": {{SerialNumber: "aa", Name: "Property A AP"}},
+		},
+	}
+	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}}
+	service := NewPropertyService(prov, gw)
+
+	result, err := service.GetDevices(context.Background(), "venue", "unauthorized-venue", "token", "req", "corr", models.ScopedDevicesQuery{PageSize: 25})
+	if result != nil || err == nil {
+		t.Fatalf("unauthorized scope must fail: result=%+v err=%v", result, err)
+	}
+	var apiErr models.ApiError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode != 404 {
+		t.Fatalf("unauthorized scope returned unexpected error: %v", err)
+	}
+
+	gw.mu.Lock()
+	statusCalls := gw.calls
+	gw.mu.Unlock()
+	if statusCalls != 0 {
+		t.Fatalf("unauthorized scope reached OWGW %d times", statusCalls)
 	}
 }
 

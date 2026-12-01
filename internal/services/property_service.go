@@ -757,11 +757,27 @@ func (s *propertyService) getAuthorizationProjection(ctx context.Context, token,
 }
 
 func (s *propertyService) materializeInventory(projection *authorizationProjection) (map[string]models.InventoryTag, error) {
-	inventory := make(map[string]models.InventoryTag, len(projection.assignments))
+	return s.materializeInventoryAssignments(projection.assignments)
+}
+
+func (s *propertyService) materializeScopedInventory(projection *authorizationProjection, serials map[string]string) (map[string]models.InventoryTag, error) {
+	assignments := make(map[string]scopeAssignment, len(serials))
+	for norm := range serials {
+		assignment, ok := projection.assignments[norm]
+		if !ok {
+			return nil, fmt.Errorf("authorized scope references missing inventory assignment %q", norm)
+		}
+		assignments[norm] = assignment
+	}
+	return s.materializeInventoryAssignments(assignments)
+}
+
+func (s *propertyService) materializeInventoryAssignments(assignments map[string]scopeAssignment) (map[string]models.InventoryTag, error) {
+	inventory := make(map[string]models.InventoryTag, len(assignments))
 	now := time.Now()
 	s.inventoryMu.Lock()
 	defer s.inventoryMu.Unlock()
-	for norm, assignment := range projection.assignments {
+	for norm, assignment := range assignments {
 		entry, ok := s.inventory[norm]
 		if !ok {
 			return nil, fmt.Errorf("shared inventory entry %q was evicted", norm)
@@ -1102,26 +1118,62 @@ func (s *propertyService) getScopeOperationalSnapshot(ctx context.Context, scope
 	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
 	defer cancel()
 
-	snapshot, state, err := s.getOperationalSnapshot(ctx, token, reqID, corrID)
-	if err != nil {
-		return nil, nil, state, err
-	}
-	if node, ok := findScope(snapshot.nodes, scopeType, scopeID); ok {
+	state := "unavailable"
+	for attempt := 0; attempt < 2; attempt++ {
+		projection, projectionState, err := s.getAuthorizationProjection(ctx, token, reqID, corrID)
+		state = projectionState
+		if err != nil {
+			return nil, nil, state, err
+		}
+
+		cachedNode, ok := findScope(projection.nodes, scopeType, scopeID)
+		if !ok {
+			if attempt == 0 {
+				// Revalidate once so a newly authorized scope is not hidden by a
+				// fresh projection, while arbitrary IDs still fail closed.
+				s.invalidateProjection(token)
+				continue
+			}
+			return nil, nil, state, models.NewApiError(404, "Not Found", "Property or venue not found in the authorized hierarchy")
+		}
+		nodes := cloneTreeNodes([]models.PropertyTreeNode{*cachedNode})
+		node := &nodes[0]
+
+		serialMap := make(map[string]string)
+		collectSerials(*node, true, serialMap)
+		inventory, err := s.materializeScopedInventory(projection, serialMap)
+		if err != nil {
+			if attempt == 0 {
+				// A selected shared entry may have been evicted or reassigned since
+				// this projection was built. Refresh authorization and resolve the
+				// requested scope again before failing closed.
+				s.invalidateProjection(token)
+				continue
+			}
+			return nil, nil, "unavailable", err
+		}
+
+		serials := make([]string, 0, len(serialMap))
+		for _, serial := range serialMap {
+			serials = append(serials, serial)
+		}
+		statuses, statusErrors, statusStale, measuredAt := s.getSharedStatuses(ctx, serials, token, reqID, corrID)
+		if len(statusErrors) > 0 {
+			state = "partial"
+		} else if statusStale && state == "complete" {
+			state = "stale"
+		}
+		if measuredAt.IsZero() {
+			measuredAt = projection.fetchedAt
+		}
+		snapshot := &operationalSnapshot{
+			nodes: nodes, inventory: inventory, statuses: statuses,
+			statusErrors: statusErrors, fetchedAt: measuredAt,
+		}
 		return snapshot, node, state, nil
 	}
 
-	// Revalidate once so a newly authorized scope is not hidden by a fresh
-	// projection, while arbitrary IDs still fail closed.
-	s.invalidateProjection(token)
-	snapshot, state, err = s.getOperationalSnapshot(ctx, token, reqID, corrID)
-	if err != nil {
-		return nil, nil, state, err
-	}
-	node, ok := findScope(snapshot.nodes, scopeType, scopeID)
-	if !ok {
-		return nil, nil, state, models.NewApiError(404, "Not Found", "Property or venue not found in the authorized hierarchy")
-	}
-	return snapshot, node, state, nil
+	return nil, nil, state, models.NewApiError(503, "Service Unavailable", "Unable to resolve the authorized Property scope")
 }
 
 func summarize(serials map[string]string, statuses map[string]models.GatewayDeviceStatus) models.ScopeSummary {
