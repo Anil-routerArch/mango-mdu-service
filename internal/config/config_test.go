@@ -59,7 +59,7 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsMissingPropertyStatusCacheShards(t *testing.T) {
+func TestLoadDefaultsMissingPropertyStatusCacheShardsTo64(t *testing.T) {
 	t.Setenv("SERVICE_NAME", "mango-mdu-service")
 	t.Setenv("SERVICE_TYPE", "mango-mdu-service")
 	t.Setenv("SERVICE_VERSION", "dev")
@@ -78,8 +78,12 @@ func TestLoadRejectsMissingPropertyStatusCacheShards(t *testing.T) {
 		}
 	})
 
-	if _, err := Load(); err == nil {
-		t.Fatal("expected missing PROPERTY_STATUS_CACHE_SHARDS to fail configuration loading")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected missing PROPERTY_STATUS_CACHE_SHARDS to use its default: %v", err)
+	}
+	if cfg.Property.StatusCacheShards != 64 {
+		t.Fatalf("expected missing PROPERTY_STATUS_CACHE_SHARDS to default to 64, got %d", cfg.Property.StatusCacheShards)
 	}
 }
 

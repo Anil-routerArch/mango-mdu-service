@@ -20,6 +20,7 @@ const (
 	propertyStatusBatchSize       = 100
 	propertyOWGWConcurrency       = 6
 	propertyCacheTTL              = 60 * time.Second
+	propertyNegativeStatusTTL     = 60 * time.Second
 	propertyMaxStaleAge           = 120 * time.Second
 	propertyMaxPrincipals         = 1_000
 	propertyMaxProjectionItems    = 500_000
@@ -380,6 +381,7 @@ type sharedStatusEntry struct {
 	status      models.GatewayDeviceStatus
 	known       bool
 	fetchedAt   time.Time
+	missingAt   time.Time
 	lastUsed    time.Time
 	connectedAt time.Time
 	sanityAt    time.Time
@@ -479,6 +481,7 @@ func (s *propertyService) UpdateDeviceStatus(eventType, serial string, connected
 		entry.status.Connected = *connected
 		entry.connectedAt = now
 		entry.known = true
+		entry.missingAt = time.Time{}
 		changed = true
 	}
 	if eventType == "healthcheck" {
@@ -784,10 +787,11 @@ func statusEntryTimestamp(entry sharedStatusEntry) time.Time {
 	return latest
 }
 
-func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[string]models.GatewayDeviceStatus, []string, bool, time.Time) {
+func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[string]models.GatewayDeviceStatus, []string, bool, bool, time.Time) {
 	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
 	missing := make([]string, 0)
 	stale := false
+	negativeCached := false
 	var asOf time.Time
 	grouped := make([][]string, len(s.statusShards))
 	for _, serial := range serials {
@@ -806,6 +810,7 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 		for _, serial := range group {
 			norm := normalizeSerial(serial)
 			entry, exists := shard.entries[norm]
+			negativeFresh := exists && !entry.missingAt.IsZero() && now.Sub(entry.missingAt) < propertyNegativeStatusTTL
 			observedAt := statusEntryTimestamp(entry)
 			if exists && entry.known && now.Sub(observedAt) < propertyMaxStaleAge {
 				statuses[norm] = entry.status
@@ -815,9 +820,19 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 				// Kafka events keep individual fields current, but they do not
 				// represent a complete OWGW Device record. Only fetchedAt controls
 				// when authoritative reconciliation is required.
-				if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyCacheTTL {
+				if negativeFresh {
+					negativeCached = true
+					if asOf.IsZero() || entry.missingAt.Before(asOf) {
+						asOf = entry.missingAt
+					}
+				} else if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyCacheTTL {
 					missing = append(missing, serial)
 					stale = true
+				}
+			} else if negativeFresh {
+				negativeCached = true
+				if asOf.IsZero() || entry.missingAt.Before(asOf) {
+					asOf = entry.missingAt
 				}
 			} else {
 				missing = append(missing, serial)
@@ -825,7 +840,7 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 		}
 		shard.mu.RUnlock()
 	}
-	return statuses, missing, stale, asOf
+	return statuses, missing, stale, negativeCached, asOf
 }
 
 func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
@@ -848,6 +863,50 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		entry.status = value
 		entry.known = true
 		entry.fetchedAt = now
+		entry.missingAt = time.Time{}
+		entry.lastUsed = now
+		shard.entries[norm] = entry
+		s.trimStatusShardLocked(shard, now)
+		shard.mu.Unlock()
+	}
+}
+
+func onlySuccessfulOWGWOmissions(errs []models.DataQualityError) bool {
+	for _, item := range errs {
+		if item.Code != "STATUS_RESPONSE_INCOMPLETE" {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *propertyService) markMissingOWGWStatuses(requested []string, values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
+	for _, serial := range requested {
+		norm := normalizeSerial(serial)
+		if norm == "" {
+			continue
+		}
+		if _, returned := values[norm]; returned {
+			continue
+		}
+		shard := s.statusShard(norm)
+		shard.mu.Lock()
+		entry := shard.entries[norm]
+		// A different OWGW batch or Kafka event may have updated this Device
+		// while the omitting request was in flight. Never let an older omission
+		// replace a newer factual field or reinstate its negative marker.
+		if statusEntryTimestamp(entry).After(refreshStarted) {
+			shard.mu.Unlock()
+			continue
+		}
+		// Preserve a recent factual Kafka connection event while OWGW catches
+		// up. The negative marker still suppresses repeated reconciliation.
+		preserveConnection := entry.known && !entry.connectedAt.IsZero() && now.Sub(entry.connectedAt) < propertyMaxStaleAge
+		if !preserveConnection {
+			entry = sharedStatusEntry{status: models.GatewayDeviceStatus{SerialNumber: serial}}
+		}
+		entry.fetchedAt = time.Time{}
+		entry.missingAt = now
 		entry.lastUsed = now
 		shard.entries[norm] = entry
 		s.trimStatusShardLocked(shard, now)
@@ -869,8 +928,11 @@ func statusRefreshKey(serials []string) string {
 
 func (s *propertyService) getSharedStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time) {
 	now := time.Now()
-	statuses, missing, stale, asOf := s.readStatusCache(serials, now)
+	statuses, missing, stale, negativeCached, asOf := s.readStatusCache(serials, now)
 	if len(missing) == 0 {
+		if negativeCached {
+			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf
+		}
 		return statuses, nil, stale, asOf
 	}
 
@@ -923,13 +985,17 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 					// A preceding singleflight invocation may have completed between
 					// this request's initial cache read and entry into the callback.
 					// Recheck so late equivalent callers do not repeat the OWGW batch.
-					_, stillMissing, _, _ := s.readStatusCache(job.missing, time.Now())
+					_, stillMissing, _, _, _ := s.readStatusCache(job.missing, time.Now())
 					if len(stillMissing) == 0 {
 						return []models.DataQualityError(nil), nil
 					}
 					started := time.Now()
 					values, batchErrs := s.getStatuses(ctx, stillMissing, token, reqID, corrID)
-					s.mergeOWGWStatuses(values, started, time.Now())
+					completedAt := time.Now()
+					s.mergeOWGWStatuses(values, started, completedAt)
+					if onlySuccessfulOWGWOmissions(batchErrs) {
+						s.markMissingOWGWStatuses(stillMissing, values, started, completedAt)
+					}
 					return batchErrs, nil
 				})
 				var batchErrs []models.DataQualityError
@@ -962,8 +1028,8 @@ enqueueRefreshJobs:
 	}
 	close(jobCh)
 	wg.Wait()
-	statuses, stillMissing, staleAfter, refreshedAt := s.readStatusCache(serials, time.Now())
-	if len(stillMissing) > 0 && len(errs) == 0 {
+	statuses, stillMissing, staleAfter, negativeAfter, refreshedAt := s.readStatusCache(serials, time.Now())
+	if (len(stillMissing) > 0 || negativeAfter) && len(errs) == 0 {
 		errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
 	}
 	if !refreshedAt.IsZero() {

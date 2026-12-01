@@ -48,7 +48,7 @@ type AuthConfig struct {
 }
 
 type PropertyConfig struct {
-	StatusCacheShards int `env:"PROPERTY_STATUS_CACHE_SHARDS,required,notEmpty"`
+	StatusCacheShards int `env:"PROPERTY_STATUS_CACHE_SHARDS" envDefault:"64"`
 }
 
 type LoggerConfig struct {

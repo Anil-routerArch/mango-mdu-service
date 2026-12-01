@@ -936,6 +936,185 @@ func TestKafkaConnectionRecoversAuthorizedUnknownDevice(t *testing.T) {
 	}
 }
 
+func TestMissingOWGWStatusIsNegativeCachedForSixtySeconds(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	gw := &fakePropertyGW{}
+	service := NewPropertyService(prov, gw)
+	ctx := context.Background()
+
+	first, err := service.GetMap(ctx, "token", "req-1", "corr-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.GetMap(ctx, "token", "req-2", "corr-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	callsWithinTTL := gw.calls
+	gw.mu.Unlock()
+	if callsWithinTTL != 1 {
+		t.Fatalf("expected one OWGW request within negative-cache TTL, got %d", callsWithinTTL)
+	}
+	for _, result := range []*models.PropertyMapResponse{first, second} {
+		if got := result.Nodes[0].Devices[0].Availability; got != "unknown" {
+			t.Fatalf("negative-cached Device must remain Unknown, got %q", got)
+		}
+		if result.DataQuality.State != "partial" || !result.DataQuality.Partial {
+			t.Fatalf("negative-cached omission must remain partial: %+v", result.DataQuality)
+		}
+	}
+
+	impl := service.(*propertyService)
+	shard := impl.statusShard("aa")
+	shard.mu.Lock()
+	entry := shard.entries["aa"]
+	entry.missingAt = time.Now().Add(-propertyNegativeStatusTTL - time.Second)
+	shard.entries["aa"] = entry
+	shard.mu.Unlock()
+	if _, err := service.GetMap(ctx, "token", "req-3", "corr-3"); err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	callsAfterTTL := gw.calls
+	gw.mu.Unlock()
+	if callsAfterTTL != 2 {
+		t.Fatalf("expected OWGW reconciliation after negative-cache TTL, got %d calls", callsAfterTTL)
+	}
+}
+
+func TestOWGWFailureIsNotNegativeCached(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	gw := &fakePropertyGW{err: errors.New("OWGW unavailable")}
+	service := NewPropertyService(prov, gw)
+	ctx := context.Background()
+	if _, err := service.GetMap(ctx, "token", "req-1", "corr-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetMap(ctx, "token", "req-2", "corr-2"); err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	calls := gw.calls
+	gw.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("failed OWGW requests must not be negative-cached, got %d calls", calls)
+	}
+}
+
+func TestKafkaConnectionClearsNegativeStatusAndRemainsVisibleDuringReconciliation(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	gw := &fakePropertyGW{}
+	service := NewPropertyService(prov, gw)
+	ctx := context.Background()
+	if _, err := service.GetMap(ctx, "token", "req-1", "corr-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	connected := true
+	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "192.0.2.10")
+	result, err := service.GetMap(ctx, "token", "req-2", "corr-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "online" {
+		t.Fatalf("Kafka connection must recover negative-cached Device as Online, got %q", got)
+	}
+	gw.mu.Lock()
+	callsAfterConnection := gw.calls
+	gw.mu.Unlock()
+	if callsAfterConnection != 2 {
+		t.Fatalf("Kafka connection should allow immediate OWGW reconciliation, got %d calls", callsAfterConnection)
+	}
+
+	if _, err := service.GetMap(ctx, "token", "req-3", "corr-3"); err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	callsWithinTTL := gw.calls
+	gw.mu.Unlock()
+	if callsWithinTTL != 2 {
+		t.Fatalf("post-connection OWGW omission was not negative-cached, got %d calls", callsWithinTTL)
+	}
+}
+
+func TestOWGWOmissionCannotOverwriteConcurrentStatusUpdates(t *testing.T) {
+	tests := []struct {
+		name   string
+		update func(*sharedStatusEntry, time.Time)
+	}{
+		{
+			name: "newer OWGW status",
+			update: func(entry *sharedStatusEntry, at time.Time) {
+				entry.fetchedAt = at
+			},
+		},
+		{
+			name: "Kafka connection",
+			update: func(entry *sharedStatusEntry, at time.Time) {
+				entry.connectedAt = at
+			},
+		},
+		{
+			name: "Kafka healthcheck",
+			update: func(entry *sharedStatusEntry, at time.Time) {
+				entry.sanityAt = at
+			},
+		},
+		{
+			name: "Kafka state IP",
+			update: func(entry *sharedStatusEntry, at time.Time) {
+				entry.ipAddressAt = at
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+			impl := service.(*propertyService)
+			refreshStarted := time.Now()
+			newerUpdate := refreshStarted.Add(time.Second)
+			shard := impl.statusShard("aa")
+			shard.mu.Lock()
+			entry := sharedStatusEntry{
+				status:   models.GatewayDeviceStatus{SerialNumber: "aa", Connected: true, IPAddress: "192.0.2.10"},
+				known:    true,
+				lastUsed: newerUpdate,
+			}
+			test.update(&entry, newerUpdate)
+			shard.entries["aa"] = entry
+			shard.mu.Unlock()
+
+			impl.markMissingOWGWStatuses(
+				[]string{"aa"},
+				map[string]models.GatewayDeviceStatus{},
+				refreshStarted,
+				newerUpdate.Add(time.Second),
+			)
+
+			shard.mu.RLock()
+			result := shard.entries["aa"]
+			shard.mu.RUnlock()
+			if !result.missingAt.IsZero() {
+				t.Fatalf("older OWGW omission reinstated negative cache after %s", test.name)
+			}
+			if !result.known || !result.status.Connected || result.status.IPAddress != "192.0.2.10" {
+				t.Fatalf("older OWGW omission overwrote %s: %+v", test.name, result)
+			}
+		})
+	}
+}
+
 func TestKafkaNonConnectionEventCannotInitializeAvailabilityOrUnauthorizedDevice(t *testing.T) {
 	prov := &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
