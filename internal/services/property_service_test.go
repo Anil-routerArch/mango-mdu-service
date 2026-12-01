@@ -563,6 +563,96 @@ func TestOperationalSnapshotSingleflightAndPrincipalIsolation(t *testing.T) {
 	}
 }
 
+func TestProjectionSingleflightWaitRespectsCallerCancellation(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+		delay:     150 * time.Millisecond,
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ownerDone := make(chan error, 1)
+	go func() {
+		_, err := service.GetPortfolio(context.Background(), "shared-token", "owner", "owner-corr")
+		ownerDone <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		prov.mu.Lock()
+		started := prov.treeCalls > 0
+		prov.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("projection owner did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	waiterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result, err := service.GetPortfolio(waiterCtx, "shared-token", "waiter", "waiter-corr")
+	if err == nil || result != nil {
+		t.Fatalf("cancelled projection waiter must fail, result=%+v err=%v", result, err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("projection waiter ignored its deadline: %s", elapsed)
+	}
+	if err := <-ownerDone; err != nil {
+		t.Fatalf("projection owner failed: %v", err)
+	}
+}
+
+func TestStatusSingleflightWaitRespectsCallerCancellation(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	gw := &fakePropertyGW{
+		statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}},
+		delay:    150 * time.Millisecond,
+	}
+	service := NewPropertyService(prov, gw)
+	ownerDone := make(chan error, 1)
+	go func() {
+		_, err := service.GetPortfolio(context.Background(), "token-a", "owner", "owner-corr")
+		ownerDone <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		gw.mu.Lock()
+		started := gw.calls > 0
+		gw.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("status owner did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	waiterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result, err := service.GetPortfolio(waiterCtx, "token-b", "waiter", "waiter-corr")
+	if err != nil {
+		t.Fatalf("status cancellation should return partial inventory data: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("status waiter ignored its deadline: %s", elapsed)
+	}
+	if result.DataQuality.State != "partial" || !result.DataQuality.Partial {
+		t.Fatalf("expected cancelled status wait to be partial: %+v", result.DataQuality)
+	}
+	if err := <-ownerDone; err != nil {
+		t.Fatalf("status owner failed: %v", err)
+	}
+}
+
 func TestSharedCachesNeverExpandAnotherPrincipalsAuthorizationProjection(t *testing.T) {
 	prov := &fakePropertyProv{
 		treesByToken: map[string]*models.OWProvTreeNode{
@@ -604,6 +694,130 @@ func TestSharedCachesNeverExpandAnotherPrincipalsAuthorizationProjection(t *test
 	impl.projectionMu.RUnlock()
 	if aCanSeeB || bCanSeeA {
 		t.Fatalf("shared data expanded a caller authorization projection: aCanSeeB=%t bCanSeeA=%t", aCanSeeB, bCanSeeA)
+	}
+}
+
+func TestSharedInventoryTransferRefreshesStalePrincipalProjection(t *testing.T) {
+	prov := &fakePropertyProv{
+		treesByToken: map[string]*models.OWProvTreeNode{
+			"token-a": {Type: "entity", Name: "Property A", UUID: "property-a"},
+			"token-b": {Type: "entity", Name: "Property B", UUID: "property-b"},
+		},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"token-a": {"entity:property-a": {{ID: "inventory-1", SerialNumber: "aa", Name: "Old AP", Entity: "property-a"}}},
+			"token-b": {"entity:property-b": {{ID: "inventory-1", SerialNumber: "aa", Name: "Transferred AP", Entity: "property-b"}}},
+		},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+
+	before, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a", "corr-a", models.ScopedDevicesQuery{PageSize: 25})
+	if err != nil || len(before.Devices) != 1 {
+		t.Fatalf("warm old projection: result=%+v err=%v", before, err)
+	}
+	// OWPROV no longer authorizes token A for the transferred Device.
+	prov.inventoryByToken["token-a"] = map[string][]models.InventoryTag{}
+	if _, err := service.GetDevices(ctx, "property", "property-b", "token-b", "req-b", "corr-b", models.ScopedDevicesQuery{PageSize: 25}); err != nil {
+		t.Fatalf("observe transferred inventory through token B: %v", err)
+	}
+
+	after, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a2", "corr-a2", models.ScopedDevicesQuery{PageSize: 25})
+	if err != nil {
+		t.Fatalf("refresh stale token A projection: %v", err)
+	}
+	if after.TotalCount != 0 || len(after.Devices) != 0 {
+		t.Fatalf("stale principal consumed transferred Device metadata: %+v", after)
+	}
+}
+
+func TestSharedInventorySameScopeMetadataUpdateRemainsReusable(t *testing.T) {
+	tree := &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"}
+	prov := &fakePropertyProv{
+		treesByToken: map[string]*models.OWProvTreeNode{"token-a": tree, "token-b": tree},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"token-a": {"entity:property-a": {{ID: "inventory-1", SerialNumber: "aa", Name: "Old name", Entity: "property-a"}}},
+			"token-b": {"entity:property-a": {{ID: "inventory-1", SerialNumber: "aa", Name: "New name", Entity: "property-a"}}},
+		},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+	query := models.ScopedDevicesQuery{PageSize: 25}
+
+	if _, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a", "corr-a", query); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetDevices(ctx, "property", "property-a", "token-b", "req-b", "corr-b", query); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a2", "corr-a2", query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Devices) != 1 || result.Devices[0].Name != "New name" {
+		t.Fatalf("same-scope metadata update was not reused: %+v", result.Devices)
+	}
+	prov.mu.Lock()
+	inventoryCalls := prov.inventoryCalls
+	prov.mu.Unlock()
+	if inventoryCalls != 2 {
+		t.Fatalf("same-scope metadata update unnecessarily refreshed token A: calls=%d", inventoryCalls)
+	}
+}
+
+func TestSharedInventoryRecordRecreationRefreshesProjection(t *testing.T) {
+	tree := &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"}
+	prov := &fakePropertyProv{
+		treesByToken: map[string]*models.OWProvTreeNode{"token-a": tree, "token-b": tree},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"token-a": {"entity:property-a": {{ID: "inventory-old", SerialNumber: "aa", Name: "Old record", Entity: "property-a"}}},
+			"token-b": {"entity:property-a": {{ID: "inventory-new", SerialNumber: "aa", Name: "New record", Entity: "property-a"}}},
+		},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+	query := models.ScopedDevicesQuery{PageSize: 25}
+
+	if _, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a", "corr-a", query); err != nil {
+		t.Fatal(err)
+	}
+	prov.inventoryByToken["token-a"] = prov.inventoryByToken["token-b"]
+	if _, err := service.GetDevices(ctx, "property", "property-a", "token-b", "req-b", "corr-b", query); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a2", "corr-a2", query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Devices) != 1 || result.Devices[0].Name != "New record" {
+		t.Fatalf("recreated inventory record did not refresh the stale projection: %+v", result.Devices)
+	}
+}
+
+func TestSharedInventoryAssignmentMismatchFailsClosedWhenRefreshFails(t *testing.T) {
+	prov := &fakePropertyProv{
+		treesByToken: map[string]*models.OWProvTreeNode{
+			"token-a": {Type: "entity", Name: "Property A", UUID: "property-a"},
+			"token-b": {Type: "entity", Name: "Property B", UUID: "property-b"},
+		},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"token-a": {"entity:property-a": {{ID: "inventory-1", SerialNumber: "aa", Name: "Old AP", Entity: "property-a"}}},
+			"token-b": {"entity:property-b": {{ID: "inventory-1", SerialNumber: "aa", Name: "Transferred AP", Entity: "property-b"}}},
+		},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+	query := models.ScopedDevicesQuery{PageSize: 25}
+	if _, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a", "corr-a", query); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetDevices(ctx, "property", "property-b", "token-b", "req-b", "corr-b", query); err != nil {
+		t.Fatal(err)
+	}
+	prov.inventoryErr = map[string]error{"refresh": errors.New("OWPROV unavailable")}
+
+	result, err := service.GetDevices(ctx, "property", "property-a", "token-a", "req-a2", "corr-a2", query)
+	if err == nil || result != nil {
+		t.Fatalf("assignment mismatch must fail closed when refresh fails: result=%+v err=%v", result, err)
 	}
 }
 
@@ -934,11 +1148,61 @@ func TestSharedStatusCachePrunesIdleEntries(t *testing.T) {
 	entry := shard.entries["olddevice"]
 	entry.lastUsed = time.Now().Add(-propertyCacheIdleAge - time.Second)
 	shard.entries["olddevice"] = entry
+	shard.lastCleanup = time.Now().Add(-propertyStatusCleanupInterval - time.Second)
 	impl.trimStatusShardLocked(shard, time.Now())
 	_, oldExists := shard.entries["olddevice"]
 	shard.mu.Unlock()
 	if oldExists {
 		t.Fatal("expected idle shared status entry to be pruned")
+	}
+}
+
+func TestSharedStatusCacheSkipsIdleScanUntilCleanupInterval(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	service.UpdateDeviceStatus("state", "olddevice", nil, nil, "10.0.0.1")
+	shard := impl.statusShard("olddevice")
+
+	shard.mu.Lock()
+	entry := shard.entries["olddevice"]
+	entry.lastUsed = time.Now().Add(-propertyCacheIdleAge - time.Second)
+	shard.entries["olddevice"] = entry
+	shard.lastCleanup = time.Now()
+	impl.trimStatusShardLocked(shard, time.Now())
+	_, stillExists := shard.entries["olddevice"]
+	shard.mu.Unlock()
+	if !stillExists {
+		t.Fatal("idle entry was scanned before the cleanup interval elapsed")
+	}
+}
+
+func TestSharedStatusCacheEnforcesCapacityWhenCleanupIsNotDue(t *testing.T) {
+	service := NewPropertyServiceWithConfig(
+		&fakePropertyProv{},
+		&fakePropertyGW{},
+		PropertyServiceConfig{StatusCacheShards: propertyMaxStatusShards},
+	)
+	impl := service.(*propertyService)
+	shard := &impl.statusShards[0]
+	limit := (propertyMaxStatusItems + len(impl.statusShards) - 1) / len(impl.statusShards)
+	now := time.Now()
+
+	shard.mu.Lock()
+	shard.lastCleanup = now
+	for i := 0; i <= limit; i++ {
+		key := fmt.Sprintf("device-%03d", i)
+		shard.entries[key] = sharedStatusEntry{lastUsed: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	impl.trimStatusShardLocked(shard, now)
+	entryCount := len(shard.entries)
+	_, oldestStillExists := shard.entries["device-000"]
+	shard.mu.Unlock()
+
+	if entryCount != limit {
+		t.Fatalf("expected capacity limit %d, got %d entries", limit, entryCount)
+	}
+	if oldestStillExists {
+		t.Fatal("capacity enforcement did not evict the least recently used entry")
 	}
 }
 

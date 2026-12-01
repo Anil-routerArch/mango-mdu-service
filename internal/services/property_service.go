@@ -17,18 +17,19 @@ import (
 )
 
 const (
-	propertyStatusBatchSize     = 100
-	propertyOWGWConcurrency     = 6
-	propertyCacheTTL            = 60 * time.Second
-	propertyMaxStaleAge         = 120 * time.Second
-	propertyMaxPrincipals       = 1_000
-	propertyMaxProjectionItems  = 500_000
-	propertyMaxInventoryItems   = 100_000
-	propertyMaxStatusItems      = 100_000
-	propertyCacheIdleAge        = 10 * time.Minute
-	propertyAggregationTimeout  = 10 * time.Second
-	propertyDefaultStatusShards = 64
-	propertyMaxStatusShards     = 1024
+	propertyStatusBatchSize       = 100
+	propertyOWGWConcurrency       = 6
+	propertyCacheTTL              = 60 * time.Second
+	propertyMaxStaleAge           = 120 * time.Second
+	propertyMaxPrincipals         = 1_000
+	propertyMaxProjectionItems    = 500_000
+	propertyMaxInventoryItems     = 100_000
+	propertyMaxStatusItems        = 100_000
+	propertyCacheIdleAge          = 10 * time.Minute
+	propertyStatusCleanupInterval = 60 * time.Second
+	propertyAggregationTimeout    = 10 * time.Second
+	propertyDefaultStatusShards   = 64
+	propertyMaxStatusShards       = 1024
 )
 
 // PropertyService provides normalized hierarchy and current-snapshot reads for
@@ -355,6 +356,8 @@ type scopeAssignment struct {
 	entityName string
 	venueID    string
 	venueName  string
+	scopeKey   string
+	recordID   string
 }
 
 type authorizationProjection struct {
@@ -367,6 +370,8 @@ type authorizationProjection struct {
 
 type sharedInventoryEntry struct {
 	tag       models.InventoryTag
+	scopeKey  string
+	recordID  string
 	fetchedAt time.Time
 	lastUsed  time.Time
 }
@@ -382,8 +387,9 @@ type sharedStatusEntry struct {
 }
 
 type statusCacheShard struct {
-	mu      sync.RWMutex
-	entries map[string]sharedStatusEntry
+	mu          sync.RWMutex
+	entries     map[string]sharedStatusEntry
+	lastCleanup time.Time
 }
 
 func cloneTreeNodes(nodes []models.PropertyTreeNode) []models.PropertyTreeNode {
@@ -429,10 +435,13 @@ func (s *propertyService) statusShard(serial string) *statusCacheShard {
 
 func (s *propertyService) trimStatusShardLocked(shard *statusCacheShard, now time.Time) {
 	limit := (propertyMaxStatusItems + len(s.statusShards) - 1) / len(s.statusShards)
-	for key, entry := range shard.entries {
-		if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
-			delete(shard.entries, key)
+	if shard.lastCleanup.IsZero() || now.Sub(shard.lastCleanup) >= propertyStatusCleanupInterval {
+		for key, entry := range shard.entries {
+			if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
+				delete(shard.entries, key)
+			}
 		}
+		shard.lastCleanup = now
 	}
 	for len(shard.entries) > limit {
 		oldestKey := ""
@@ -506,8 +515,9 @@ func indexProjectionNodes(nodes []models.PropertyTreeNode, currentEntityID, curr
 			assignment.entityID, assignment.entityName = entityID, entityName
 			assignment.venueID, assignment.venueName = node.ID, node.Name
 		}
-		out[scopeCacheKey(node.Type, node.ID)] = node
-		metadata[scopeCacheKey(node.Type, node.ID)] = assignment
+		assignment.scopeKey = scopeCacheKey(node.Type, node.ID)
+		out[assignment.scopeKey] = node
+		metadata[assignment.scopeKey] = assignment
 		indexProjectionNodes(node.Children, entityID, entityName, out, metadata)
 	}
 }
@@ -539,6 +549,15 @@ func minimalSharedInventoryTag(tag models.InventoryTag) models.InventoryTag {
 	return tag
 }
 
+func inventoryRecordID(tag models.InventoryTag, normalizedSerial string) string {
+	if id := strings.TrimSpace(tag.ID); id != "" {
+		return id
+	}
+	// OWPROV normally supplies an inventory UUID. Serial is the only stable
+	// fallback available for older records that omit it.
+	return "serial:" + normalizedSerial
+}
+
 func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now time.Time) {
 	s.inventoryMu.Lock()
 	defer s.inventoryMu.Unlock()
@@ -547,7 +566,14 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now t
 		if norm == "" {
 			continue
 		}
-		s.inventory[norm] = sharedInventoryEntry{tag: minimalSharedInventoryTag(tag), fetchedAt: now, lastUsed: now}
+		scopeType, scopeID := inventoryScope(tag)
+		s.inventory[norm] = sharedInventoryEntry{
+			tag:       minimalSharedInventoryTag(tag),
+			scopeKey:  scopeCacheKey(scopeType, scopeID),
+			recordID:  inventoryRecordID(tag, norm),
+			fetchedAt: now,
+			lastUsed:  now,
+		}
 	}
 	for key, entry := range s.inventory {
 		if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
@@ -605,6 +631,7 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 			return nil, models.NewApiError(502, "Bad Gateway", "OWPROV returned duplicate authorized inventory serial numbers")
 		}
 		assignment := scopeMetadata[scopeCacheKey(scopeType, scopeID)]
+		assignment.recordID = inventoryRecordID(tag, norm)
 		assignments[norm] = assignment
 		node.Devices = append(node.Devices, tag.SerialNumber)
 		if node.DeviceNames == nil {
@@ -696,17 +723,22 @@ func (s *propertyService) getAuthorizationProjection(ctx context.Context, token,
 	}
 	s.projectionMu.Unlock()
 
-	value, err, _ := s.projectionSF.Do(key, func() (any, error) {
+	resultCh := s.projectionSF.DoChan(key, func() (any, error) {
 		return s.refreshProjection(ctx, key, token, reqID, corrID)
 	})
-	if err != nil {
-		return nil, "unavailable", err
+	select {
+	case <-ctx.Done():
+		return nil, "unavailable", ctx.Err()
+	case result := <-resultCh:
+		if result.Err != nil {
+			return nil, "unavailable", result.Err
+		}
+		projection, ok := result.Val.(*authorizationProjection)
+		if !ok || projection == nil {
+			return nil, "unavailable", fmt.Errorf("invalid authorization projection")
+		}
+		return projection, "complete", nil
 	}
-	projection, ok := value.(*authorizationProjection)
-	if !ok || projection == nil {
-		return nil, "unavailable", fmt.Errorf("invalid authorization projection")
-	}
-	return projection, "complete", nil
 }
 
 func (s *propertyService) materializeInventory(projection *authorizationProjection) (map[string]models.InventoryTag, error) {
@@ -718,6 +750,9 @@ func (s *propertyService) materializeInventory(projection *authorizationProjecti
 		entry, ok := s.inventory[norm]
 		if !ok {
 			return nil, fmt.Errorf("shared inventory entry %q was evicted", norm)
+		}
+		if entry.scopeKey != assignment.scopeKey || entry.recordID != assignment.recordID {
+			return nil, fmt.Errorf("shared inventory assignment changed for %q", norm)
 		}
 		entry.lastUsed = now
 		s.inventory[norm] = entry
@@ -869,6 +904,14 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 
 	var errsMu sync.Mutex
 	errs := make([]models.DataQualityError, 0)
+	var cancellationOnce sync.Once
+	appendCancellation := func() {
+		cancellationOnce.Do(func() {
+			errsMu.Lock()
+			errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_CANCELLED", Retryable: true})
+			errsMu.Unlock()
+		})
+	}
 	jobCh := make(chan refreshJob)
 	var wg sync.WaitGroup
 	for range min(propertyOWGWConcurrency, len(jobs)) {
@@ -876,7 +919,7 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 		go func() {
 			defer wg.Done()
 			for job := range jobCh {
-				value, _, _ := s.statusSF.Do(job.key, func() (any, error) {
+				resultCh := s.statusSF.DoChan(job.key, func() (any, error) {
 					// A preceding singleflight invocation may have completed between
 					// this request's initial cache read and entry into the callback.
 					// Recheck so late equivalent callers do not repeat the OWGW batch.
@@ -889,7 +932,18 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 					s.mergeOWGWStatuses(values, started, time.Now())
 					return batchErrs, nil
 				})
-				batchErrs, _ := value.([]models.DataQualityError)
+				var batchErrs []models.DataQualityError
+				select {
+				case <-ctx.Done():
+					appendCancellation()
+					return
+				case result := <-resultCh:
+					if result.Err != nil {
+						batchErrs = []models.DataQualityError{{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true}}
+					} else {
+						batchErrs, _ = result.Val.([]models.DataQualityError)
+					}
+				}
 				if len(batchErrs) > 0 {
 					errsMu.Lock()
 					errs = append(errs, batchErrs...)
@@ -929,6 +983,9 @@ func (s *propertyService) invalidateProjection(token string) {
 }
 
 func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
+	defer cancel()
+
 	projection, state, err := s.getAuthorizationProjection(ctx, token, reqID, corrID)
 	if err != nil {
 		return nil, state, err
@@ -964,6 +1021,9 @@ func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, req
 }
 
 func (s *propertyService) getScopeOperationalSnapshot(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*operationalSnapshot, *models.PropertyTreeNode, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
+	defer cancel()
+
 	snapshot, state, err := s.getOperationalSnapshot(ctx, token, reqID, corrID)
 	if err != nil {
 		return nil, nil, state, err
