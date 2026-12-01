@@ -1222,6 +1222,75 @@ func TestOWGWOmissionCannotOverwriteConcurrentStatusUpdates(t *testing.T) {
 	}
 }
 
+func TestOlderOWGWSuccessCannotOverwriteNewerAuthoritativeRefresh(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	olderStarted := base
+	newerStarted := base.Add(time.Second)
+	newerCompleted := base.Add(2 * time.Second)
+
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: false},
+	}, newerStarted, newerCompleted)
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true},
+	}, olderStarted, base.Add(3*time.Second))
+
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if !entry.known || entry.status.Connected {
+		t.Fatalf("older OWGW success overwrote newer authoritative status: %+v", entry)
+	}
+	if !entry.authoritativeStartedAt.Equal(newerStarted) || !entry.fetchedAt.Equal(newerCompleted) {
+		t.Fatalf("older OWGW success changed authoritative timestamps: %+v", entry)
+	}
+
+	latestStarted := base.Add(4 * time.Second)
+	latestCompleted := base.Add(5 * time.Second)
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true},
+	}, latestStarted, latestCompleted)
+	shard.mu.RLock()
+	entry = shard.entries["aa"]
+	shard.mu.RUnlock()
+	if !entry.status.Connected || !entry.authoritativeStartedAt.Equal(latestStarted) {
+		t.Fatalf("newer OWGW success did not replace older status: %+v", entry)
+	}
+}
+
+func TestOlderOWGWSuccessCannotOverwriteNewerOmission(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	olderStarted := base
+	newerStarted := base.Add(time.Second)
+	newerCompleted := base.Add(2 * time.Second)
+
+	impl.markMissingOWGWStatuses(
+		[]string{"aa"},
+		map[string]models.GatewayDeviceStatus{},
+		newerStarted,
+		newerCompleted,
+	)
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true},
+	}, olderStarted, base.Add(3*time.Second))
+
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.known || entry.missingAt.IsZero() {
+		t.Fatalf("older OWGW success overwrote newer omission: %+v", entry)
+	}
+	if !entry.authoritativeStartedAt.Equal(newerStarted) {
+		t.Fatalf("newer omission ordering timestamp was not retained: %+v", entry)
+	}
+}
+
 func TestKafkaNonConnectionEventCannotInitializeAvailabilityOrUnauthorizedDevice(t *testing.T) {
 	prov := &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},

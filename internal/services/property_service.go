@@ -378,14 +378,15 @@ type sharedInventoryEntry struct {
 }
 
 type sharedStatusEntry struct {
-	status      models.GatewayDeviceStatus
-	known       bool
-	fetchedAt   time.Time
-	missingAt   time.Time
-	lastUsed    time.Time
-	connectedAt time.Time
-	sanityAt    time.Time
-	ipAddressAt time.Time
+	status                 models.GatewayDeviceStatus
+	known                  bool
+	fetchedAt              time.Time
+	missingAt              time.Time
+	lastUsed               time.Time
+	authoritativeStartedAt time.Time
+	connectedAt            time.Time
+	sanityAt               time.Time
+	ipAddressAt            time.Time
 }
 
 type statusCacheShard struct {
@@ -879,6 +880,13 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		shard := s.statusShard(norm)
 		shard.mu.Lock()
 		entry := shard.entries[norm]
+		// Portfolio and scoped requests can refresh the same Device in different
+		// singleflight batches. A response from an older attempt must not replace
+		// an authoritative refresh that started later and completed first.
+		if entry.authoritativeStartedAt.After(refreshStarted) {
+			shard.mu.Unlock()
+			continue
+		}
 		if entry.connectedAt.After(refreshStarted) {
 			value.Connected = entry.status.Connected
 		}
@@ -893,6 +901,7 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		entry.fetchedAt = now
 		entry.missingAt = time.Time{}
 		entry.lastUsed = now
+		entry.authoritativeStartedAt = refreshStarted
 		shard.entries[norm] = entry
 		s.trimStatusShardLocked(shard, now)
 		shard.mu.Unlock()
@@ -923,7 +932,7 @@ func (s *propertyService) markMissingOWGWStatuses(requested []string, values map
 		// A different OWGW batch or Kafka event may have updated this Device
 		// while the omitting request was in flight. Never let an older omission
 		// replace a newer factual field or reinstate its negative marker.
-		if statusEntryTimestamp(entry).After(refreshStarted) {
+		if entry.authoritativeStartedAt.After(refreshStarted) || statusEntryTimestamp(entry).After(refreshStarted) {
 			shard.mu.Unlock()
 			continue
 		}
@@ -936,6 +945,7 @@ func (s *propertyService) markMissingOWGWStatuses(requested []string, values map
 		entry.fetchedAt = time.Time{}
 		entry.missingAt = now
 		entry.lastUsed = now
+		entry.authoritativeStartedAt = refreshStarted
 		shard.entries[norm] = entry
 		s.trimStatusShardLocked(shard, now)
 		shard.mu.Unlock()
