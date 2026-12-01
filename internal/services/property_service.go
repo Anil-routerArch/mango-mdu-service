@@ -17,17 +17,18 @@ import (
 )
 
 const (
-	propertyStatusBatchSize    = 100
-	propertyOWGWConcurrency    = 6
-	propertyCacheTTL           = 60 * time.Second
-	propertyMaxStaleAge        = 120 * time.Second
-	propertyMaxPrincipals      = 1_000
-	propertyMaxProjectionItems = 500_000
-	propertyMaxInventoryItems  = 100_000
-	propertyMaxStatusItems     = 100_000
-	propertyCacheIdleAge       = 10 * time.Minute
-	propertyAggregationTimeout = 10 * time.Second
-	propertyStatusShardCount   = 64
+	propertyStatusBatchSize     = 100
+	propertyOWGWConcurrency     = 6
+	propertyCacheTTL            = 60 * time.Second
+	propertyMaxStaleAge         = 120 * time.Second
+	propertyMaxPrincipals       = 1_000
+	propertyMaxProjectionItems  = 500_000
+	propertyMaxInventoryItems   = 100_000
+	propertyMaxStatusItems      = 100_000
+	propertyCacheIdleAge        = 10 * time.Minute
+	propertyAggregationTimeout  = 10 * time.Second
+	propertyDefaultStatusShards = 64
+	propertyMaxStatusShards     = 1024
 )
 
 // PropertyService provides normalized hierarchy and current-snapshot reads for
@@ -162,22 +163,38 @@ type propertyService struct {
 	inventoryMu sync.RWMutex
 	inventory   map[string]sharedInventoryEntry
 
-	statusShards [propertyStatusShardCount]statusCacheShard
+	statusShards []statusCacheShard
 	owgwLimiter  chan struct{}
 }
 
+// PropertyServiceConfig controls bounded Property workspace caches.
+type PropertyServiceConfig struct {
+	StatusCacheShards int
+}
+
 func NewPropertyService(provClient propertyProvisioningClient, gwClient propertyGatewayClient, logger ...*slog.Logger) PropertyService {
+	// Retained for isolated programmatic callers and tests. Production startup
+	// uses NewPropertyServiceWithConfig after validating the required env value.
+	return NewPropertyServiceWithConfig(provClient, gwClient, PropertyServiceConfig{StatusCacheShards: propertyDefaultStatusShards}, logger...)
+}
+
+func NewPropertyServiceWithConfig(provClient propertyProvisioningClient, gwClient propertyGatewayClient, cfg PropertyServiceConfig, logger ...*slog.Logger) PropertyService {
 	l := slog.Default()
 	if len(logger) > 0 && logger[0] != nil {
 		l = logger[0]
 	}
+	statusShardCount := cfg.StatusCacheShards
+	if statusShardCount <= 0 || statusShardCount > propertyMaxStatusShards {
+		panic(fmt.Sprintf("Property status cache shard count must be between 1 and %d, got %d", propertyMaxStatusShards, statusShardCount))
+	}
 	s := &propertyService{
-		provClient:  provClient,
-		gwClient:    gwClient,
-		logger:      l,
-		projections: make(map[string]*authorizationProjection),
-		inventory:   make(map[string]sharedInventoryEntry),
-		owgwLimiter: make(chan struct{}, propertyOWGWConcurrency),
+		provClient:   provClient,
+		gwClient:     gwClient,
+		logger:       l,
+		projections:  make(map[string]*authorizationProjection),
+		inventory:    make(map[string]sharedInventoryEntry),
+		statusShards: make([]statusCacheShard, statusShardCount),
+		owgwLimiter:  make(chan struct{}, propertyOWGWConcurrency),
 	}
 	for i := range s.statusShards {
 		s.statusShards[i].entries = make(map[string]sharedStatusEntry)
@@ -397,21 +414,21 @@ func principalCacheKey(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func statusShardIndex(serial string) int {
+func statusShardIndex(serial string, shardCount int) int {
 	h := uint32(2166136261)
 	for i := 0; i < len(serial); i++ {
 		h ^= uint32(serial[i])
 		h *= 16777619
 	}
-	return int(h % propertyStatusShardCount)
+	return int(h % uint32(shardCount))
 }
 
 func (s *propertyService) statusShard(serial string) *statusCacheShard {
-	return &s.statusShards[statusShardIndex(serial)]
+	return &s.statusShards[statusShardIndex(serial, len(s.statusShards))]
 }
 
 func (s *propertyService) trimStatusShardLocked(shard *statusCacheShard, now time.Time) {
-	limit := propertyMaxStatusItems / propertyStatusShardCount
+	limit := (propertyMaxStatusItems + len(s.statusShards) - 1) / len(s.statusShards)
 	for key, entry := range shard.entries {
 		if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
 			delete(shard.entries, key)
@@ -737,11 +754,12 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 	missing := make([]string, 0)
 	stale := false
 	var asOf time.Time
-	grouped := make([][]string, propertyStatusShardCount)
+	grouped := make([][]string, len(s.statusShards))
 	for _, serial := range serials {
 		norm := normalizeSerial(serial)
 		if norm != "" {
-			grouped[statusShardIndex(norm)] = append(grouped[statusShardIndex(norm)], serial)
+			index := statusShardIndex(norm, len(s.statusShards))
+			grouped[index] = append(grouped[index], serial)
 		}
 	}
 	for index, group := range grouped {
@@ -753,13 +771,16 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 		for _, serial := range group {
 			norm := normalizeSerial(serial)
 			entry, exists := shard.entries[norm]
-			measuredAt := statusEntryTimestamp(entry)
-			if exists && entry.known && now.Sub(measuredAt) < propertyMaxStaleAge {
+			observedAt := statusEntryTimestamp(entry)
+			if exists && entry.known && now.Sub(observedAt) < propertyMaxStaleAge {
 				statuses[norm] = entry.status
-				if asOf.IsZero() || measuredAt.Before(asOf) {
-					asOf = measuredAt
+				if asOf.IsZero() || observedAt.Before(asOf) {
+					asOf = observedAt
 				}
-				if now.Sub(measuredAt) >= propertyCacheTTL {
+				// Kafka events keep individual fields current, but they do not
+				// represent a complete OWGW Device record. Only fetchedAt controls
+				// when authoritative reconciliation is required.
+				if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyCacheTTL {
 					missing = append(missing, serial)
 					stale = true
 				}

@@ -171,6 +171,18 @@ func TestPropertyTreeFlattensAssignedScopesWrapper(t *testing.T) {
 	}
 }
 
+func TestPropertyServiceStatusShardConfiguration(t *testing.T) {
+	configured := NewPropertyServiceWithConfig(
+		&fakePropertyProv{},
+		&fakePropertyGW{},
+		PropertyServiceConfig{StatusCacheShards: 128},
+	).(*propertyService)
+	if len(configured.statusShards) != 128 {
+		t.Fatalf("expected 128 configured status shards, got %d", len(configured.statusShards))
+	}
+
+}
+
 func TestPropertyTreeResponseOmitsDeviceSerials(t *testing.T) {
 	service := NewPropertyService(&fakePropertyProv{tree: &models.OWProvTreeNode{
 		Type: "entity", Name: "Property A", UUID: "property-a", Devices: []string{"sensitive-serial"},
@@ -861,6 +873,55 @@ func TestKafkaPatchDoesNotOverwriteNewerOWGWStatus(t *testing.T) {
 	}
 	if device.IPAddress != "192.168.1.20" {
 		t.Fatalf("CRITICAL: old Kafka patch overwrote newer OWGW IP! Expected 192.168.1.20, got %s", device.IPAddress)
+	}
+}
+
+func TestKafkaHealthchecksDoNotSuppressAuthoritativeOWGWRefresh(t *testing.T) {
+	sanity := 90.0
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true, Sanity: &sanity}}}
+	service := NewPropertyService(prov, gw)
+	ctx := context.Background()
+
+	if _, err := service.GetMap(ctx, "token", "req", "corr"); err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	if gw.calls != 1 {
+		gw.mu.Unlock()
+		t.Fatalf("expected one initial OWGW fetch, got %d", gw.calls)
+	}
+	gw.statuses = []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: false, Sanity: &sanity}}
+	gw.mu.Unlock()
+
+	impl := service.(*propertyService)
+	shard := impl.statusShard("aa")
+	shard.mu.Lock()
+	entry := shard.entries["aa"]
+	entry.fetchedAt = time.Now().Add(-propertyCacheTTL - time.Second)
+	shard.entries["aa"] = entry
+	shard.mu.Unlock()
+
+	// A recent healthcheck must update its field without making the complete
+	// OWGW record appear freshly reconciled.
+	latestSanity := 95.0
+	service.UpdateDeviceStatus("healthcheck", "aa", nil, &latestSanity, "")
+
+	result, err := service.GetMap(ctx, "token", "req", "corr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.mu.Lock()
+	statusCalls := gw.calls
+	gw.mu.Unlock()
+	if statusCalls != 2 {
+		t.Fatalf("recent healthcheck suppressed authoritative OWGW refresh: calls=%d", statusCalls)
+	}
+	if got := result.Nodes[0].Devices[0].Availability; got != "offline" {
+		t.Fatalf("expected refreshed OWGW connection state to be Offline, got %q", got)
 	}
 }
 

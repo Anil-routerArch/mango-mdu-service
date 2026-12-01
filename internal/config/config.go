@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -46,6 +47,10 @@ type AuthConfig struct {
 	Enabled bool `env:"AUTH_ENABLED" envDefault:"true"`
 }
 
+type PropertyConfig struct {
+	StatusCacheShards int `env:"PROPERTY_STATUS_CACHE_SHARDS,required,notEmpty"`
+}
+
 type LoggerConfig struct {
 	logger.Config
 }
@@ -61,6 +66,7 @@ type Config struct {
 	Discovery DiscoveryConfig
 	RPC       RPCConfig
 	Auth      AuthConfig
+	Property  PropertyConfig
 	Logger    LoggerConfig
 	Subsystem SubsystemConfig
 }
@@ -70,6 +76,9 @@ func Load() (*Config, error) {
 	var c Config
 	if err := env.Parse(&c); err != nil {
 		return nil, err
+	}
+	if c.Property.StatusCacheShards < 1 || c.Property.StatusCacheShards > 1024 {
+		return nil, fmt.Errorf("PROPERTY_STATUS_CACHE_SHARDS must be between 1 and 1024, got %d", c.Property.StatusCacheShards)
 	}
 	return &c, nil
 }
