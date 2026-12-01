@@ -10,12 +10,81 @@ import (
 
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 	"github.com/routerarchitects/ra-common-mods/apperror"
+	"golang.org/x/sync/errgroup"
 )
 
-const propertyInventorySelectBatchSize = 100
+const (
+	propertyInventorySelectBatchSize = 100
+	propertyInventoryPageConcurrency = 4
+)
 
 type scopeInventoryReferences struct {
 	Devices []string `json:"devices"`
+}
+
+// GetAuthorizedInventory retrieves the caller's complete, RBAC-filtered
+// inventory. Counts are reconciled around pagination so MDU never publishes a
+// partial authorization projection when an OWPROV page fails or the result is
+// observably changing underneath an offset scan.
+func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrID string) ([]models.InventoryTag, error) {
+	before, err := c.GetInventoryCount(ctx, token, reqID, corrID, false)
+	if err != nil {
+		return nil, err
+	}
+	if before < 0 || before > pageSize*maxPages {
+		return nil, models.NewApiError(http.StatusBadGateway, "Bad Gateway", "authorized OWPROV inventory exceeds the supported 50,000-device limit")
+	}
+
+	pageCount := (before + pageSize - 1) / pageSize
+	pages := make([][]models.InventoryTag, pageCount)
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(propertyInventoryPageConcurrency)
+	for pageIndex := 0; pageIndex < pageCount; pageIndex++ {
+		pageIndex := pageIndex
+		group.Go(func() error {
+			offset := pageIndex * pageSize
+			page, err := c.GetInventory(groupCtx, token, reqID, corrID, pageSize, offset, false)
+			if err != nil {
+				return err
+			}
+			if len(page) == 0 {
+				return models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned an incomplete authorized inventory page")
+			}
+			pages[pageIndex] = page
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+
+	all := make([]models.InventoryTag, 0, before)
+	seen := make(map[string]struct{}, before)
+	for _, page := range pages {
+		for _, tag := range page {
+			key := strings.TrimSpace(tag.ID)
+			if key == "" {
+				key = normalizeSerial(tag.SerialNumber)
+			}
+			if key == "" {
+				return nil, models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned an inventory record without an identity")
+			}
+			if _, duplicate := seen[key]; duplicate {
+				return nil, models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned duplicate inventory records during pagination")
+			}
+			seen[key] = struct{}{}
+			all = append(all, tag)
+		}
+	}
+
+	after, err := c.GetInventoryCount(ctx, token, reqID, corrID, false)
+	if err != nil {
+		return nil, err
+	}
+	if before != after || len(all) != after {
+		return nil, models.NewApiError(http.StatusConflict, "Conflict", "authorized OWPROV inventory changed during pagination; retry the request")
+	}
+	return all, nil
 }
 
 // GetPropertyTree retrieves the caller's authorization-filtered OWPROV tree.

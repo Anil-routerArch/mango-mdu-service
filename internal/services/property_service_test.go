@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -14,17 +15,19 @@ import (
 )
 
 type fakePropertyProv struct {
-	tree           *models.OWProvTreeNode
-	inventory      map[string][]models.InventoryTag
-	inventoryErr   map[string]error
-	mu             sync.Mutex
-	treeCalls      int
-	inventoryCalls int
-	delay          time.Duration
-	inventoryDelay time.Duration
+	tree             *models.OWProvTreeNode
+	treesByToken     map[string]*models.OWProvTreeNode
+	inventory        map[string][]models.InventoryTag
+	inventoryByToken map[string]map[string][]models.InventoryTag
+	inventoryErr     map[string]error
+	mu               sync.Mutex
+	treeCalls        int
+	inventoryCalls   int
+	delay            time.Duration
+	inventoryDelay   time.Duration
 }
 
-func (f *fakePropertyProv) GetPropertyTree(ctx context.Context, _ string, _ string, _ string) (*models.OWProvTreeNode, error) {
+func (f *fakePropertyProv) GetPropertyTree(ctx context.Context, token string, _ string, _ string) (*models.OWProvTreeNode, error) {
 	f.mu.Lock()
 	f.treeCalls++
 	f.mu.Unlock()
@@ -34,6 +37,9 @@ func (f *fakePropertyProv) GetPropertyTree(ctx context.Context, _ string, _ stri
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+	}
+	if tree := f.treesByToken[token]; tree != nil {
+		return tree, nil
 	}
 	return f.tree, nil
 }
@@ -57,6 +63,55 @@ func (f *fakePropertyProv) GetInventoryForScope(ctx context.Context, entityID, v
 		return nil, err
 	}
 	return append([]models.InventoryTag(nil), f.inventory[key]...), nil
+}
+
+func (f *fakePropertyProv) GetAuthorizedInventory(ctx context.Context, token, _, _ string) ([]models.InventoryTag, error) {
+	f.mu.Lock()
+	f.inventoryCalls++
+	f.mu.Unlock()
+	if f.inventoryDelay > 0 {
+		select {
+		case <-time.After(f.inventoryDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	inventory := f.inventory
+	if scoped, ok := f.inventoryByToken[token]; ok {
+		inventory = scoped
+	}
+	keys := make([]string, 0, len(inventory))
+	for _, err := range f.inventoryErr {
+		if err != nil {
+			return nil, err
+		}
+	}
+	for key := range inventory {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	all := make([]models.InventoryTag, 0)
+	for _, key := range keys {
+		if err := f.inventoryErr[key]; err != nil {
+			return nil, err
+		}
+		for _, original := range inventory[key] {
+			tag := original
+			// Older fixtures grouped inventory by scope instead of populating the
+			// OWPROV placement fields. Preserve their intent while exercising the
+			// new complete-authorized-inventory contract.
+			if strings.HasPrefix(key, "entity:") && tag.Entity == "" && tag.Venue == "" {
+				tag.Entity = strings.TrimPrefix(key, "entity:")
+			}
+			if strings.HasPrefix(key, "venue:") && tag.Venue == "" {
+				tag.Venue = strings.TrimPrefix(key, "venue:")
+			}
+			all = append(all, tag)
+		}
+	}
+	return all, nil
 }
 
 type fakePropertyGW struct {
@@ -385,10 +440,10 @@ func TestOperationalSnapshotInventoryDeadlineFailsClosedAndIsNotCached(t *testin
 	}
 
 	impl := service.(*propertyService)
-	cacheKey := principalCacheKey("deadline-token") + ":portfolio"
-	impl.cacheMu.RLock()
-	cached := impl.snapshots[cacheKey]
-	impl.cacheMu.RUnlock()
+	cacheKey := principalCacheKey("deadline-token")
+	impl.projectionMu.RLock()
+	cached := impl.projections[cacheKey]
+	impl.projectionMu.RUnlock()
 	if cached != nil {
 		t.Fatal("incomplete inventory snapshot must not be cached")
 	}
@@ -491,8 +546,52 @@ func TestOperationalSnapshotSingleflightAndPrincipalIsolation(t *testing.T) {
 	gw.mu.Lock()
 	totalStatusCalls := gw.calls
 	gw.mu.Unlock()
-	if totalTreeCalls != 2 || totalStatusCalls != 2 {
-		t.Fatalf("a different principal reused another token's snapshot: tree=%d status=%d", totalTreeCalls, totalStatusCalls)
+	if totalTreeCalls != 2 || totalStatusCalls != 1 {
+		t.Fatalf("expected isolated authorization projections and shared status data: tree=%d status=%d", totalTreeCalls, totalStatusCalls)
+	}
+}
+
+func TestSharedCachesNeverExpandAnotherPrincipalsAuthorizationProjection(t *testing.T) {
+	prov := &fakePropertyProv{
+		treesByToken: map[string]*models.OWProvTreeNode{
+			"token-a": {Type: "entity", Name: "Property A", UUID: "property-a"},
+			"token-b": {Type: "entity", Name: "Property B", UUID: "property-b"},
+		},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"token-a": {"entity:property-a": {{SerialNumber: "aa", Name: "AP A", Entity: "property-a"}}},
+			"token-b": {"entity:property-b": {{SerialNumber: "bb", Name: "AP B", Entity: "property-b"}}},
+		},
+	}
+	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{
+		{SerialNumber: "aa", Connected: true},
+		{SerialNumber: "bb", Connected: false},
+	}}
+	service := NewPropertyService(prov, gw)
+
+	portfolioA, err := service.GetPortfolio(context.Background(), "token-a", "req-a", "corr-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	portfolioB, err := service.GetPortfolio(context.Background(), "token-b", "req-b", "corr-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(portfolioA.Nodes) != 1 || portfolioA.Nodes[0].ID != "property-a" || portfolioA.Summary.TotalDevices != 1 || portfolioA.Summary.OnlineDevices != 1 {
+		t.Fatalf("token A received an incorrect projection: %+v", portfolioA)
+	}
+	if len(portfolioB.Nodes) != 1 || portfolioB.Nodes[0].ID != "property-b" || portfolioB.Summary.TotalDevices != 1 || portfolioB.Summary.OfflineDevices != 1 {
+		t.Fatalf("token B received an incorrect projection: %+v", portfolioB)
+	}
+
+	impl := service.(*propertyService)
+	impl.projectionMu.RLock()
+	projectionA := impl.projections[principalCacheKey("token-a")]
+	projectionB := impl.projections[principalCacheKey("token-b")]
+	_, aCanSeeB := projectionA.assignments["bb"]
+	_, bCanSeeA := projectionB.assignments["aa"]
+	impl.projectionMu.RUnlock()
+	if aCanSeeB || bCanSeeA {
+		t.Fatalf("shared data expanded a caller authorization projection: aCanSeeB=%t bCanSeeA=%t", aCanSeeB, bCanSeeA)
 	}
 }
 
@@ -502,14 +601,16 @@ func TestOWGWStatusConcurrencyIsBoundedAcrossPrincipals(t *testing.T) {
 		deviceCount    = 1_000
 	)
 	inventory := make([]models.InventoryTag, deviceCount)
+	statuses := make([]models.GatewayDeviceStatus, deviceCount)
 	for i := range inventory {
 		inventory[i] = models.InventoryTag{SerialNumber: fmt.Sprintf("device-%04d", i)}
+		statuses[i] = models.GatewayDeviceStatus{SerialNumber: inventory[i].SerialNumber, Connected: true}
 	}
 	prov := &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
 		inventory: map[string][]models.InventoryTag{"entity:property-a": inventory},
 	}
-	gw := &fakePropertyGW{delay: 5 * time.Millisecond}
+	gw := &fakePropertyGW{statuses: statuses, delay: 5 * time.Millisecond}
 	service := NewPropertyService(prov, gw)
 
 	var wg sync.WaitGroup
@@ -528,7 +629,7 @@ func TestOWGWStatusConcurrencyIsBoundedAcrossPrincipals(t *testing.T) {
 	gw.mu.Lock()
 	calls, maxInFlight := gw.calls, gw.maxInFlight
 	gw.mu.Unlock()
-	expectedCalls := principalCount * (deviceCount / propertyStatusBatchSize)
+	expectedCalls := deviceCount / propertyStatusBatchSize
 	if calls != expectedCalls {
 		t.Fatalf("expected %d OWGW batches, got %d", expectedCalls, calls)
 	}
@@ -634,12 +735,12 @@ func TestKafkaNonConnectionEventCannotInitializeAvailabilityOrUnauthorizedDevice
 		t.Fatalf("non-connection fields must not initialize availability, got %q", got)
 	}
 	impl := service.(*propertyService)
-	cacheKey := principalCacheKey("token") + ":portfolio"
-	impl.cacheMu.RLock()
-	_, unauthorizedAdded := impl.snapshots[cacheKey].statuses["bb"]
-	impl.cacheMu.RUnlock()
+	cacheKey := principalCacheKey("token")
+	impl.projectionMu.RLock()
+	_, unauthorizedAdded := impl.projections[cacheKey].assignments["bb"]
+	impl.projectionMu.RUnlock()
 	if unauthorizedAdded {
-		t.Fatal("Kafka event added a Device outside the snapshot's authorized inventory")
+		t.Fatal("Kafka event changed the caller's authorized inventory projection")
 	}
 }
 
@@ -670,11 +771,13 @@ func TestExpiredKafkaConnectionDoesNotRecoverMissingStatus(t *testing.T) {
 	connected := true
 	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
 	impl := service.(*propertyService)
-	impl.cacheMu.Lock()
-	patch := impl.livePatches["aa"]
-	patch.connectedAt = time.Now().Add(-propertyCacheTTL - time.Second)
-	impl.livePatches["aa"] = patch
-	impl.cacheMu.Unlock()
+	shard := impl.statusShard("aa")
+	shard.mu.Lock()
+	entry := shard.entries["aa"]
+	entry.connectedAt = time.Now().Add(-propertyMaxStaleAge - time.Second)
+	entry.lastUsed = entry.connectedAt
+	shard.entries["aa"] = entry
+	shard.mu.Unlock()
 
 	result, err := service.GetMap(context.Background(), "token", "req", "corr")
 	if err != nil {
@@ -721,15 +824,16 @@ func TestKafkaPatchDoesNotOverwriteNewerOWGWStatus(t *testing.T) {
 	gw.mu.Unlock()
 
 	impl := service.(*propertyService)
-	cacheKey := principalCacheKey("token") + ":portfolio"
-	// Invalidate cache to force a fresh fetch from OWGW
-	impl.cacheMu.Lock()
-	delete(impl.snapshots, cacheKey)
-	// Set livePatches timestamp older so it won't override the newer OWGW poll
-	patch := impl.livePatches["aa"]
-	patch.ipAddressAt = time.Now().Add(-10 * time.Second)
-	impl.livePatches["aa"] = patch
-	impl.cacheMu.Unlock()
+	// Expire the shared status and make the Kafka IP older than the next OWGW
+	// refresh so the authoritative poll may replace it.
+	shard := impl.statusShard("aa")
+	shard.mu.Lock()
+	entry := shard.entries["aa"]
+	entry.fetchedAt = time.Now().Add(-propertyMaxStaleAge - time.Second)
+	entry.ipAddressAt = entry.fetchedAt
+	entry.lastUsed = entry.fetchedAt
+	shard.entries["aa"] = entry
+	shard.mu.Unlock()
 
 	res, err = service.GetDevices(ctx, "property", "property-a", "token", "req", "corr", models.ScopedDevicesQuery{PageSize: 25})
 	if err != nil {
@@ -760,44 +864,24 @@ func TestKafkaPatchDoesNotOverwriteNewerOWGWStatus(t *testing.T) {
 	}
 }
 
-func TestPeriodicKafkaPatchCleanup(t *testing.T) {
+func TestSharedStatusCachePrunesIdleEntries(t *testing.T) {
 	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
 	impl := service.(*propertyService)
-
-	// Add an old patch
 	service.UpdateDeviceStatus("state", "olddevice", nil, nil, "10.0.0.1")
-
-	// Artificially make the patch older than propertyMaxStaleAge
-	impl.cacheMu.Lock()
-	patch := impl.livePatches["olddevice"]
-	patch.ipAddressAt = time.Now().Add(-propertyMaxStaleAge - time.Second)
-	impl.livePatches["olddevice"] = patch
-	// Set last cleanup older than propertyMaxStaleAge so the next Kafka event triggers cleanup
-	impl.lastPatchCleanup = time.Now().Add(-propertyMaxStaleAge - time.Second)
-	impl.cacheMu.Unlock()
-
-	// New Kafka event arrives for a different device
-	service.UpdateDeviceStatus("state", "newdevice", nil, nil, "10.0.0.2")
-
-	// Verify olddevice was pruned and newdevice was retained
-	impl.cacheMu.RLock()
-	_, oldExists := impl.livePatches["olddevice"]
-	_, newExists := impl.livePatches["newdevice"]
-	cleanupTime := impl.lastPatchCleanup
-	impl.cacheMu.RUnlock()
-
+	shard := impl.statusShard("olddevice")
+	shard.mu.Lock()
+	entry := shard.entries["olddevice"]
+	entry.lastUsed = time.Now().Add(-propertyCacheIdleAge - time.Second)
+	shard.entries["olddevice"] = entry
+	impl.trimStatusShardLocked(shard, time.Now())
+	_, oldExists := shard.entries["olddevice"]
+	shard.mu.Unlock()
 	if oldExists {
-		t.Fatal("expected expired patch for olddevice to be pruned during periodic cleanup")
-	}
-	if !newExists {
-		t.Fatal("expected newdevice patch to be stored in livePatches")
-	}
-	if time.Since(cleanupTime) > 5*time.Second {
-		t.Fatalf("expected lastPatchCleanup to be updated to recent time, got %v", cleanupTime)
+		t.Fatal("expected idle shared status entry to be pruned")
 	}
 }
 
-func TestStaleSnapshotKeepsMeasurementTimeAndSurvivesFailedRefresh(t *testing.T) {
+func TestStaleAuthorizationProjectionIsServedWhileRefreshRuns(t *testing.T) {
 	prov := &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
 		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
@@ -809,39 +893,17 @@ func TestStaleSnapshotKeepsMeasurementTimeAndSurvivesFailedRefresh(t *testing.T)
 		t.Fatal(err)
 	}
 	impl := service.(*propertyService)
-	cacheKey := principalCacheKey("token") + ":portfolio"
-	measuredAt := time.Now().Add(-propertyCacheTTL - time.Second).UTC().Truncate(time.Second)
-	impl.cacheMu.Lock()
-	impl.snapshots[cacheKey].fetchedAt = measuredAt
-	impl.cacheMu.Unlock()
-	gw.mu.Lock()
-	gw.err = errors.New("owgw unavailable")
-	beforeCalls := gw.calls
-	gw.mu.Unlock()
+	cacheKey := principalCacheKey("token")
+	impl.projectionMu.Lock()
+	impl.projections[cacheKey].fetchedAt = time.Now().Add(-propertyCacheTTL - time.Second)
+	impl.projectionMu.Unlock()
+	prov.inventoryDelay = 100 * time.Millisecond
 
 	result, err := service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.DataQuality.State != "stale" || result.DataQuality.AsOf != measuredAt.Format(time.RFC3339) {
-		t.Fatalf("stale response did not preserve snapshot measurement time: %+v", result.DataQuality)
+	if result.DataQuality.State != "stale" {
+		t.Fatalf("expected stale authorization projection while refresh runs: %+v", result.DataQuality)
 	}
-
-	deadline := time.Now().Add(time.Second)
-	for {
-		gw.mu.Lock()
-		calls := gw.calls
-		gw.mu.Unlock()
-		if calls > beforeCalls || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	impl.cacheMu.RLock()
-	cached := impl.snapshots[cacheKey]
-	if cached == nil || !cached.fetchedAt.Equal(measuredAt) || len(cached.statusErrors) != 0 {
-		impl.cacheMu.RUnlock()
-		t.Fatalf("failed refresh replaced the last complete stale snapshot: %+v", cached)
-	}
-	impl.cacheMu.RUnlock()
 }

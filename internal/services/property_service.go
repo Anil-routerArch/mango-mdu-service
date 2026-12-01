@@ -19,10 +19,15 @@ import (
 const (
 	propertyStatusBatchSize    = 100
 	propertyOWGWConcurrency    = 6
-	propertyCacheTTL           = 30 * time.Second
+	propertyCacheTTL           = 60 * time.Second
 	propertyMaxStaleAge        = 120 * time.Second
-	propertyMaxSnapshots       = 16
+	propertyMaxPrincipals      = 1_000
+	propertyMaxProjectionItems = 500_000
+	propertyMaxInventoryItems  = 100_000
+	propertyMaxStatusItems     = 100_000
+	propertyCacheIdleAge       = 10 * time.Minute
 	propertyAggregationTimeout = 10 * time.Second
+	propertyStatusShardCount   = 64
 )
 
 // PropertyService provides normalized hierarchy and current-snapshot reads for
@@ -137,7 +142,7 @@ func (s *propertyService) GetPortfolio(ctx context.Context, token, reqID, corrID
 
 type propertyProvisioningClient interface {
 	GetPropertyTree(ctx context.Context, token, reqID, corrID string) (*models.OWProvTreeNode, error)
-	GetInventoryForScope(ctx context.Context, entityID, venueID, token, reqID, corrID string) ([]models.InventoryTag, error)
+	GetAuthorizedInventory(ctx context.Context, token, reqID, corrID string) ([]models.InventoryTag, error)
 }
 
 type propertyGatewayClient interface {
@@ -145,15 +150,20 @@ type propertyGatewayClient interface {
 }
 
 type propertyService struct {
-	provClient       propertyProvisioningClient
-	gwClient         propertyGatewayClient
-	logger           *slog.Logger
-	sfGroup          singleflight.Group
-	cacheMu          sync.RWMutex
-	snapshots        map[string]*operationalSnapshot
-	livePatches      map[string]deviceStatusPatch
-	lastPatchCleanup time.Time
-	owgwLimiter      chan struct{}
+	provClient   propertyProvisioningClient
+	gwClient     propertyGatewayClient
+	logger       *slog.Logger
+	projectionSF singleflight.Group
+	statusSF     singleflight.Group
+
+	projectionMu sync.RWMutex
+	projections  map[string]*authorizationProjection
+
+	inventoryMu sync.RWMutex
+	inventory   map[string]sharedInventoryEntry
+
+	statusShards [propertyStatusShardCount]statusCacheShard
+	owgwLimiter  chan struct{}
 }
 
 func NewPropertyService(provClient propertyProvisioningClient, gwClient propertyGatewayClient, logger ...*slog.Logger) PropertyService {
@@ -161,14 +171,18 @@ func NewPropertyService(provClient propertyProvisioningClient, gwClient property
 	if len(logger) > 0 && logger[0] != nil {
 		l = logger[0]
 	}
-	return &propertyService{
+	s := &propertyService{
 		provClient:  provClient,
 		gwClient:    gwClient,
 		logger:      l,
-		snapshots:   make(map[string]*operationalSnapshot),
-		livePatches: make(map[string]deviceStatusPatch),
+		projections: make(map[string]*authorizationProjection),
+		inventory:   make(map[string]sharedInventoryEntry),
 		owgwLimiter: make(chan struct{}, propertyOWGWConcurrency),
 	}
+	for i := range s.statusShards {
+		s.statusShards[i].entries = make(map[string]sharedStatusEntry)
+	}
+	return s
 }
 
 func normalizeTreeNode(node models.OWProvTreeNode) models.PropertyTreeNode {
@@ -241,38 +255,6 @@ func collectSerials(node models.PropertyTreeNode, recursive bool, out map[string
 	}
 }
 
-// hydrateScopeInventory replaces tree-provided device references with the
-// authoritative inventory serials resolved from each OWPROV scope record.
-// The structural tree remains lightweight; operational views opt into this.
-func (s *propertyService) hydrateScopeInventory(ctx context.Context, node *models.PropertyTreeNode, inventory map[string]models.InventoryTag, token, reqID, corrID string) error {
-	entityID, venueID := "", ""
-	if node.Type == "property" {
-		entityID = node.ID
-	} else {
-		venueID = node.ID
-	}
-	tags, err := s.provClient.GetInventoryForScope(ctx, entityID, venueID, token, reqID, corrID)
-	if err != nil {
-		return err
-	}
-	node.Devices = node.Devices[:0]
-	node.DeviceNames = make(map[string]string, len(tags))
-	for _, tag := range tags {
-		if strings.TrimSpace(tag.SerialNumber) != "" {
-			norm := normalizeSerial(tag.SerialNumber)
-			node.Devices = append(node.Devices, tag.SerialNumber)
-			node.DeviceNames[norm] = tag.Name
-			inventory[norm] = tag
-		}
-	}
-	for i := range node.Children {
-		if err := s.hydrateScopeInventory(ctx, &node.Children[i], inventory, token, reqID, corrID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (s *propertyService) getStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError) {
 	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
 	if len(serials) == 0 {
@@ -293,6 +275,12 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 		go func() {
 			defer wg.Done()
 			for batch := range jobs {
+				requested := make(map[string]struct{}, len(batch))
+				for _, serial := range batch {
+					if norm := normalizeSerial(serial); norm != "" {
+						requested[norm] = struct{}{}
+					}
+				}
 				select {
 				case s.owgwLimiter <- struct{}{}:
 				case <-ctx.Done():
@@ -305,7 +293,10 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 					errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true})
 				} else {
 					for _, status := range values {
-						statuses[normalizeSerial(status.SerialNumber)] = status
+						norm := normalizeSerial(status.SerialNumber)
+						if _, wanted := requested[norm]; wanted {
+							statuses[norm] = status
+						}
 					}
 				}
 				mu.Unlock()
@@ -328,27 +319,54 @@ enqueueLoop:
 	if ctx.Err() != nil {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_CANCELLED", Retryable: true})
 	}
+	if len(statuses) < len(serials) && len(errorsOut) == 0 {
+		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
+	}
 	return statuses, errorsOut
 }
 
 type operationalSnapshot struct {
-	nodes          []models.PropertyTreeNode
-	inventory      map[string]models.InventoryTag
-	statuses       map[string]models.GatewayDeviceStatus
-	statusErrors   []models.DataQualityError
-	refreshStarted time.Time
-	fetchedAt      time.Time
-	fingerprint    string
+	nodes        []models.PropertyTreeNode
+	inventory    map[string]models.InventoryTag
+	statuses     map[string]models.GatewayDeviceStatus
+	statusErrors []models.DataQualityError
+	fetchedAt    time.Time
 }
 
-type deviceStatusPatch struct {
-	connected   *bool
+type scopeAssignment struct {
+	entityID   string
+	entityName string
+	venueID    string
+	venueName  string
+}
+
+type authorizationProjection struct {
+	nodes       []models.PropertyTreeNode
+	assignments map[string]scopeAssignment
+	serials     []string
+	fetchedAt   time.Time
+	lastUsed    time.Time
+}
+
+type sharedInventoryEntry struct {
+	tag       models.InventoryTag
+	fetchedAt time.Time
+	lastUsed  time.Time
+}
+
+type sharedStatusEntry struct {
+	status      models.GatewayDeviceStatus
+	known       bool
+	fetchedAt   time.Time
+	lastUsed    time.Time
 	connectedAt time.Time
-	sanity      *float64
-	sanitySet   bool
 	sanityAt    time.Time
-	ipAddress   string
 	ipAddressAt time.Time
+}
+
+type statusCacheShard struct {
+	mu      sync.RWMutex
+	entries map[string]sharedStatusEntry
 }
 
 func cloneTreeNodes(nodes []models.PropertyTreeNode) []models.PropertyTreeNode {
@@ -371,42 +389,6 @@ func cloneTreeNodes(nodes []models.PropertyTreeNode) []models.PropertyTreeNode {
 	return out
 }
 
-// operationalSnapshotView captures immutable maps/slices while cacheMu is held.
-// Cached snapshots use copy-on-write for live status updates, so requests do not
-// need to copy a 50,000-Device inventory on every filter or pagination change.
-func operationalSnapshotView(snapshot *operationalSnapshot) *operationalSnapshot {
-	if snapshot == nil {
-		return nil
-	}
-	return &operationalSnapshot{
-		nodes:          snapshot.nodes,
-		inventory:      snapshot.inventory,
-		statuses:       snapshot.statuses,
-		statusErrors:   append([]models.DataQualityError(nil), snapshot.statusErrors...),
-		refreshStarted: snapshot.refreshStarted,
-		fetchedAt:      snapshot.fetchedAt,
-		fingerprint:    snapshot.fingerprint,
-	}
-}
-
-func operationalFingerprint(nodes []models.PropertyTreeNode) string {
-	parts := make([]string, 0)
-	var visit func([]models.PropertyTreeNode)
-	visit = func(items []models.PropertyTreeNode) {
-		for _, node := range items {
-			parts = append(parts, node.Type+":"+node.ID)
-			for _, serial := range node.Devices {
-				parts = append(parts, node.Type+":"+node.ID+"/"+normalizeSerial(serial))
-			}
-			visit(node.Children)
-		}
-	}
-	visit(nodes)
-	sort.Strings(parts)
-	hash := sha256.Sum256([]byte(strings.Join(parts, "\n")))
-	return hex.EncodeToString(hash[:])
-}
-
 func principalCacheKey(token string) string {
 	if token == "" {
 		return ""
@@ -415,253 +397,549 @@ func principalCacheKey(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func applyDeviceStatusPatch(status models.GatewayDeviceStatus, patch deviceStatusPatch, newerThan time.Time) models.GatewayDeviceStatus {
-	if patch.connected != nil && patch.connectedAt.After(newerThan) {
-		status.Connected = *patch.connected
+func statusShardIndex(serial string) int {
+	h := uint32(2166136261)
+	for i := 0; i < len(serial); i++ {
+		h ^= uint32(serial[i])
+		h *= 16777619
 	}
-	if patch.sanitySet && patch.sanityAt.After(newerThan) {
-		status.Sanity = patch.sanity
-	}
-	if patch.ipAddress != "" && patch.ipAddressAt.After(newerThan) {
-		status.IPAddress = patch.ipAddress
-	}
-	return status
+	return int(h % propertyStatusShardCount)
 }
 
-// applyLivePatches merges factual Kafka fields into an OWGW status snapshot.
-// A missing status may only be initialized by a recent explicit connection or
-// disconnection event, and only for a Device in the caller-authorized inventory.
-func applyLivePatches(statuses map[string]models.GatewayDeviceStatus, inventory map[string]models.InventoryTag, patches map[string]deviceStatusPatch, refreshStarted, missingStatusCutoff time.Time) {
-	for norm, tag := range inventory {
-		patch, ok := patches[norm]
-		if !ok {
-			continue
-		}
+func (s *propertyService) statusShard(serial string) *statusCacheShard {
+	return &s.statusShards[statusShardIndex(serial)]
+}
 
-		status, exists := statuses[norm]
-		newerThan := refreshStarted
-		if !exists {
-			if patch.connected == nil || !patch.connectedAt.After(missingStatusCutoff) {
-				continue
+func (s *propertyService) trimStatusShardLocked(shard *statusCacheShard, now time.Time) {
+	limit := propertyMaxStatusItems / propertyStatusShardCount
+	for key, entry := range shard.entries {
+		if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
+			delete(shard.entries, key)
+		}
+	}
+	for len(shard.entries) > limit {
+		oldestKey := ""
+		var oldest time.Time
+		for key, entry := range shard.entries {
+			if oldestKey == "" || entry.lastUsed.Before(oldest) {
+				oldestKey, oldest = key, entry.lastUsed
 			}
-			status = models.GatewayDeviceStatus{SerialNumber: tag.SerialNumber}
-			newerThan = missingStatusCutoff
 		}
-		statuses[norm] = applyDeviceStatusPatch(status, patch, newerThan)
+		if oldestKey == "" {
+			break
+		}
+		delete(shard.entries, oldestKey)
 	}
 }
 
-// Caller must hold cacheMu.
-func (s *propertyService) cleanupLivePatches(now time.Time) {
-	if now.Sub(s.lastPatchCleanup) < propertyMaxStaleAge {
-		return
-	}
-	s.lastPatchCleanup = now
-	for serial, patch := range s.livePatches {
-		latest := patch.connectedAt
-		if patch.sanityAt.After(latest) {
-			latest = patch.sanityAt
-		}
-		if patch.ipAddressAt.After(latest) {
-			latest = patch.ipAddressAt
-		}
-		if now.Sub(latest) > propertyMaxStaleAge {
-			delete(s.livePatches, serial)
-		}
-	}
-}
-
-// UpdateDeviceStatus merges only fields carried by a Kafka event. State events
-// contain no availability or sanity fields and therefore cannot overwrite a
-// complete OWGW status with Go zero values.
+// UpdateDeviceStatus updates one shared status entry. Authorization is never
+// inferred from this cache; every Property response is intersected with its
+// caller-specific OWPROV inventory projection before reading the entry.
 func (s *propertyService) UpdateDeviceStatus(eventType, serial string, connected *bool, sanity *float64, ipAddress string) {
 	norm := normalizeSerial(serial)
 	if norm == "" {
 		return
 	}
 	now := time.Now()
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	s.cleanupLivePatches(now)
-	patch := s.livePatches[norm]
-	eventPatch := deviceStatusPatch{}
+	shard := s.statusShard(norm)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	entry := shard.entries[norm]
+	if entry.status.SerialNumber == "" {
+		entry.status.SerialNumber = serial
+	}
 	changed := false
 	if connected != nil {
-		value := *connected
-		patch.connected = &value
-		patch.connectedAt = now
-		eventPatch.connected = &value
-		eventPatch.connectedAt = now
+		entry.status.Connected = *connected
+		entry.connectedAt = now
+		entry.known = true
 		changed = true
 	}
 	if eventType == "healthcheck" {
-		patch.sanity = sanity
-		patch.sanitySet = true
-		patch.sanityAt = now
-		eventPatch.sanity = sanity
-		eventPatch.sanitySet = true
-		eventPatch.sanityAt = now
+		entry.status.Sanity = sanity
+		entry.sanityAt = now
 		changed = true
 	}
 	if ipAddress != "" {
-		patch.ipAddress = ipAddress
-		patch.ipAddressAt = now
-		eventPatch.ipAddress = ipAddress
-		eventPatch.ipAddressAt = now
+		entry.status.IPAddress = ipAddress
+		entry.ipAddressAt = now
 		changed = true
 	}
 	if !changed {
 		return
 	}
-	s.livePatches[norm] = patch
-	for _, snap := range s.snapshots {
-		tag, authorized := snap.inventory[norm]
-		if !authorized {
+	entry.lastUsed = now
+	shard.entries[norm] = entry
+	s.trimStatusShardLocked(shard, now)
+}
+
+func scopeCacheKey(scopeType, id string) string {
+	return scopeType + ":" + id
+}
+
+func indexProjectionNodes(nodes []models.PropertyTreeNode, currentEntityID, currentEntityName string, out map[string]*models.PropertyTreeNode, metadata map[string]scopeAssignment) {
+	for i := range nodes {
+		node := &nodes[i]
+		entityID, entityName := currentEntityID, currentEntityName
+		assignment := scopeAssignment{}
+		if node.Type == "property" {
+			entityID, entityName = node.ID, node.Name
+			assignment.entityID, assignment.entityName = node.ID, node.Name
+		} else {
+			assignment.entityID, assignment.entityName = entityID, entityName
+			assignment.venueID, assignment.venueName = node.ID, node.Name
+		}
+		out[scopeCacheKey(node.Type, node.ID)] = node
+		metadata[scopeCacheKey(node.Type, node.ID)] = assignment
+		indexProjectionNodes(node.Children, entityID, entityName, out, metadata)
+	}
+}
+
+func inventoryScope(tag models.InventoryTag) (scopeType, scopeID string) {
+	venueID, entityID := strings.TrimSpace(tag.Venue), strings.TrimSpace(tag.Entity)
+	if tag.ExtendedInfo != nil {
+		if venueID == "" && tag.ExtendedInfo.Venue != nil {
+			venueID = strings.TrimSpace(tag.ExtendedInfo.Venue.ID)
+		}
+		if entityID == "" && tag.ExtendedInfo.Entity != nil {
+			entityID = strings.TrimSpace(tag.ExtendedInfo.Entity.ID)
+		}
+	}
+	if venueID != "" {
+		return "venue", venueID
+	}
+	if entityID != "" {
+		return "property", entityID
+	}
+	return "", ""
+}
+
+func minimalSharedInventoryTag(tag models.InventoryTag) models.InventoryTag {
+	// Extended information can contain scope names from a newer assignment than
+	// a caller's cached authorization projection. Scope identity and display
+	// names are reconstructed from that projection when building the response.
+	tag.ExtendedInfo = nil
+	return tag
+}
+
+func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now time.Time) {
+	s.inventoryMu.Lock()
+	defer s.inventoryMu.Unlock()
+	for _, tag := range tags {
+		norm := normalizeSerial(tag.SerialNumber)
+		if norm == "" {
 			continue
 		}
-		cur, exists := snap.statuses[norm]
-		if !exists {
-			if eventPatch.connected == nil {
-				continue
-			}
-			cur = models.GatewayDeviceStatus{SerialNumber: tag.SerialNumber}
-		}
-		nextStatuses := make(map[string]models.GatewayDeviceStatus, len(snap.statuses)+1)
-		for key, value := range snap.statuses {
-			nextStatuses[key] = value
-		}
-		nextStatuses[norm] = applyDeviceStatusPatch(cur, eventPatch, time.Time{})
-		snap.statuses = nextStatuses
+		s.inventory[norm] = sharedInventoryEntry{tag: minimalSharedInventoryTag(tag), fetchedAt: now, lastUsed: now}
 	}
-}
-
-func (s *propertyService) fetchOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, error) {
-	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
-	defer cancel()
-
-	refreshStarted := time.Now()
-	tree, err := s.GetTree(ctx, token, reqID, corrID)
-	if err != nil {
-		return nil, err
-	}
-	inventory := make(map[string]models.InventoryTag)
-	for i := range tree.Nodes {
-		if err := s.hydrateScopeInventory(ctx, &tree.Nodes[i], inventory, token, reqID, corrID); err != nil {
-			return nil, err
+	for key, entry := range s.inventory {
+		if now.Sub(entry.lastUsed) > propertyCacheIdleAge {
+			delete(s.inventory, key)
 		}
 	}
-	serials := make([]string, 0, len(inventory))
-	for _, tag := range inventory {
-		serials = append(serials, tag.SerialNumber)
-	}
-	statuses, statusErrors := s.getStatuses(ctx, serials, token, reqID, corrID)
-
-	s.cacheMu.RLock()
-	applyLivePatches(statuses, inventory, s.livePatches, refreshStarted, time.Now().Add(-propertyCacheTTL))
-	s.cacheMu.RUnlock()
-
-	return &operationalSnapshot{
-		nodes: tree.Nodes, inventory: inventory, statuses: statuses,
-		statusErrors: statusErrors, refreshStarted: refreshStarted, fetchedAt: time.Now(), fingerprint: operationalFingerprint(tree.Nodes),
-	}, nil
-}
-
-func (s *propertyService) refreshAndStoreOperationalSnapshot(ctx context.Context, token, reqID, corrID, fullKey string) (*operationalSnapshot, error) {
-	refreshed, err := s.fetchOperationalSnapshot(ctx, token, reqID, corrID)
-	if err != nil {
-		return nil, err
-	}
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	// Close the fetch/publish race: an event received after fetch applied its
-	// patches but before this lock was acquired must also reach the new snapshot.
-	applyLivePatches(refreshed.statuses, refreshed.inventory, s.livePatches, refreshed.refreshStarted, time.Now().Add(-propertyCacheTTL))
-	if current := s.snapshots[fullKey]; current != nil && current.fingerprint == refreshed.fingerprint && time.Since(current.fetchedAt) < propertyMaxStaleAge && len(current.statusErrors) == 0 && len(refreshed.statusErrors) > 0 {
-		return nil, fmt.Errorf("operational snapshot refresh was incomplete")
-	}
-	s.snapshots[fullKey] = refreshed
-	now := time.Now()
-	for key, snapshot := range s.snapshots {
-		if now.Sub(snapshot.fetchedAt) > 10*time.Minute {
-			delete(s.snapshots, key)
-		}
-	}
-	for len(s.snapshots) > propertyMaxSnapshots {
+	for len(s.inventory) > propertyMaxInventoryItems {
 		oldestKey := ""
-		var oldestAt time.Time
-		for key, snapshot := range s.snapshots {
-			if key == fullKey {
-				continue
-			}
-			if oldestKey == "" || snapshot.fetchedAt.Before(oldestAt) {
-				oldestKey, oldestAt = key, snapshot.fetchedAt
+		var oldest time.Time
+		for key, entry := range s.inventory {
+			if oldestKey == "" || entry.lastUsed.Before(oldest) {
+				oldestKey, oldest = key, entry.lastUsed
 			}
 		}
 		if oldestKey == "" {
 			break
 		}
-		delete(s.snapshots, oldestKey)
+		delete(s.inventory, oldestKey)
 	}
-	s.cleanupLivePatches(now)
-	return operationalSnapshotView(refreshed), nil
 }
 
-func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, string, error) {
-	principalKey := principalCacheKey(token)
-	if principalKey == "" {
-		snapshot, err := s.fetchOperationalSnapshot(ctx, token, reqID, corrID)
+func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, token, reqID, corrID string) (*authorizationProjection, error) {
+	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
+	defer cancel()
+
+	tree, err := s.GetTree(ctx, token, reqID, corrID)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := s.provClient.GetAuthorizedInventory(ctx, token, reqID, corrID)
+	if err != nil {
+		return nil, err
+	}
+
+	nodes := cloneTreeNodes(tree.Nodes)
+	nodeIndex := make(map[string]*models.PropertyTreeNode)
+	scopeMetadata := make(map[string]scopeAssignment)
+	indexProjectionNodes(nodes, "", "", nodeIndex, scopeMetadata)
+	assignments := make(map[string]scopeAssignment, len(tags))
+	serials := make([]string, 0, len(tags))
+	authorizedTags := make([]models.InventoryTag, 0, len(tags))
+	for _, tag := range tags {
+		norm := normalizeSerial(tag.SerialNumber)
+		if norm == "" {
+			continue
+		}
+		scopeType, scopeID := inventoryScope(tag)
+		node := nodeIndex[scopeCacheKey(scopeType, scopeID)]
+		if node == nil {
+			// Inventory access alone must never make an otherwise hidden scope
+			// visible in the Property workspace.
+			continue
+		}
+		if _, duplicate := assignments[norm]; duplicate {
+			return nil, models.NewApiError(502, "Bad Gateway", "OWPROV returned duplicate authorized inventory serial numbers")
+		}
+		assignment := scopeMetadata[scopeCacheKey(scopeType, scopeID)]
+		assignments[norm] = assignment
+		node.Devices = append(node.Devices, tag.SerialNumber)
+		if node.DeviceNames == nil {
+			node.DeviceNames = make(map[string]string)
+		}
+		node.DeviceNames[norm] = tag.Name
+		serials = append(serials, tag.SerialNumber)
+		authorizedTags = append(authorizedTags, tag)
+	}
+	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
+	now := time.Now()
+	s.storeSharedInventory(authorizedTags, now)
+	return &authorizationProjection{nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
+}
+
+func (s *propertyService) storeProjection(key string, projection *authorizationProjection) {
+	if key == "" || projection == nil {
+		return
+	}
+	now := time.Now()
+	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
+	s.projections[key] = projection
+	for cacheKey, cached := range s.projections {
+		if now.Sub(cached.lastUsed) > propertyCacheIdleAge {
+			delete(s.projections, cacheKey)
+		}
+	}
+	projectionItems := 0
+	for _, cached := range s.projections {
+		projectionItems += len(cached.assignments)
+	}
+	for len(s.projections) > propertyMaxPrincipals || projectionItems > propertyMaxProjectionItems {
+		oldestKey := ""
+		var oldest time.Time
+		for cacheKey, cached := range s.projections {
+			if cacheKey == key {
+				continue
+			}
+			if oldestKey == "" || cached.lastUsed.Before(oldest) {
+				oldestKey, oldest = cacheKey, cached.lastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		projectionItems -= len(s.projections[oldestKey].assignments)
+		delete(s.projections, oldestKey)
+	}
+}
+
+func (s *propertyService) refreshProjection(ctx context.Context, key, token, reqID, corrID string) (*authorizationProjection, error) {
+	projection, err := s.fetchAuthorizationProjection(ctx, token, reqID, corrID)
+	if err != nil {
+		return nil, err
+	}
+	s.storeProjection(key, projection)
+	return projection, nil
+}
+
+func (s *propertyService) getAuthorizationProjection(ctx context.Context, token, reqID, corrID string) (*authorizationProjection, string, error) {
+	key := principalCacheKey(token)
+	if key == "" {
+		projection, err := s.fetchAuthorizationProjection(ctx, token, reqID, corrID)
 		if err != nil {
 			return nil, "unavailable", err
 		}
-		state := "complete"
-		if len(snapshot.statusErrors) > 0 {
-			state = "partial"
-		}
-		return operationalSnapshotView(snapshot), state, nil
+		return projection, "complete", nil
 	}
-	fullKey := principalKey + ":portfolio"
-	s.cacheMu.RLock()
-	cached := s.snapshots[fullKey]
+
+	now := time.Now()
+	s.projectionMu.Lock()
+	cached := s.projections[key]
 	if cached != nil {
-		age := time.Since(cached.fetchedAt)
+		cached.lastUsed = now
+		age := now.Sub(cached.fetchedAt)
 		if age < propertyCacheTTL {
-			out := operationalSnapshotView(cached)
-			s.cacheMu.RUnlock()
-			state := "complete"
-			if len(out.statusErrors) > 0 {
-				state = "partial"
-			}
-			return out, state, nil
+			s.projectionMu.Unlock()
+			return cached, "complete", nil
 		}
 		if age < propertyMaxStaleAge {
-			out := operationalSnapshotView(cached)
-			s.cacheMu.RUnlock()
-			tokenClone := strings.Clone(token)
-			reqIDClone := strings.Clone(reqID)
-			corrIDClone := strings.Clone(corrID)
-			_ = s.sfGroup.DoChan(fullKey, func() (any, error) {
-				return s.refreshAndStoreOperationalSnapshot(context.Background(), tokenClone, reqIDClone, corrIDClone, fullKey)
+			s.projectionMu.Unlock()
+			tokenClone, reqClone, corrClone := strings.Clone(token), strings.Clone(reqID), strings.Clone(corrID)
+			_ = s.projectionSF.DoChan(key, func() (any, error) {
+				return s.refreshProjection(context.Background(), key, tokenClone, reqClone, corrClone)
 			})
-			return out, "stale", nil
+			return cached, "stale", nil
 		}
 	}
-	s.cacheMu.RUnlock()
+	s.projectionMu.Unlock()
 
-	value, err, _ := s.sfGroup.Do(fullKey, func() (any, error) {
-		return s.refreshAndStoreOperationalSnapshot(ctx, token, reqID, corrID, fullKey)
+	value, err, _ := s.projectionSF.Do(key, func() (any, error) {
+		return s.refreshProjection(ctx, key, token, reqID, corrID)
 	})
 	if err != nil {
 		return nil, "unavailable", err
 	}
-	snapshot, ok := value.(*operationalSnapshot)
-	if !ok || snapshot == nil {
-		return nil, "unavailable", fmt.Errorf("invalid operational snapshot")
+	projection, ok := value.(*authorizationProjection)
+	if !ok || projection == nil {
+		return nil, "unavailable", fmt.Errorf("invalid authorization projection")
 	}
-	state := "complete"
-	if len(snapshot.statusErrors) > 0 {
+	return projection, "complete", nil
+}
+
+func (s *propertyService) materializeInventory(projection *authorizationProjection) (map[string]models.InventoryTag, error) {
+	inventory := make(map[string]models.InventoryTag, len(projection.assignments))
+	now := time.Now()
+	s.inventoryMu.Lock()
+	defer s.inventoryMu.Unlock()
+	for norm, assignment := range projection.assignments {
+		entry, ok := s.inventory[norm]
+		if !ok {
+			return nil, fmt.Errorf("shared inventory entry %q was evicted", norm)
+		}
+		entry.lastUsed = now
+		s.inventory[norm] = entry
+		tag := entry.tag
+		tag.Entity, tag.Venue = assignment.entityID, assignment.venueID
+		tag.ExtendedInfo = &models.InventoryExtendedInfo{}
+		if assignment.entityID != "" {
+			tag.ExtendedInfo.Entity = &models.ExtendedEntity{ID: assignment.entityID, Name: assignment.entityName}
+		}
+		if assignment.venueID != "" {
+			tag.ExtendedInfo.Venue = &models.ExtendedVenue{ID: assignment.venueID, Name: assignment.venueName}
+		}
+		inventory[norm] = tag
+	}
+	return inventory, nil
+}
+
+func statusEntryTimestamp(entry sharedStatusEntry) time.Time {
+	latest := entry.fetchedAt
+	if entry.connectedAt.After(latest) {
+		latest = entry.connectedAt
+	}
+	if entry.sanityAt.After(latest) {
+		latest = entry.sanityAt
+	}
+	if entry.ipAddressAt.After(latest) {
+		latest = entry.ipAddressAt
+	}
+	return latest
+}
+
+func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[string]models.GatewayDeviceStatus, []string, bool, time.Time) {
+	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
+	missing := make([]string, 0)
+	stale := false
+	var asOf time.Time
+	grouped := make([][]string, propertyStatusShardCount)
+	for _, serial := range serials {
+		norm := normalizeSerial(serial)
+		if norm != "" {
+			grouped[statusShardIndex(norm)] = append(grouped[statusShardIndex(norm)], serial)
+		}
+	}
+	for index, group := range grouped {
+		if len(group) == 0 {
+			continue
+		}
+		shard := &s.statusShards[index]
+		shard.mu.RLock()
+		for _, serial := range group {
+			norm := normalizeSerial(serial)
+			entry, exists := shard.entries[norm]
+			measuredAt := statusEntryTimestamp(entry)
+			if exists && entry.known && now.Sub(measuredAt) < propertyMaxStaleAge {
+				statuses[norm] = entry.status
+				if asOf.IsZero() || measuredAt.Before(asOf) {
+					asOf = measuredAt
+				}
+				if now.Sub(measuredAt) >= propertyCacheTTL {
+					missing = append(missing, serial)
+					stale = true
+				}
+			} else {
+				missing = append(missing, serial)
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	return statuses, missing, stale, asOf
+}
+
+func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
+	for norm, value := range values {
+		if norm == "" {
+			continue
+		}
+		shard := s.statusShard(norm)
+		shard.mu.Lock()
+		entry := shard.entries[norm]
+		if entry.connectedAt.After(refreshStarted) {
+			value.Connected = entry.status.Connected
+		}
+		if entry.sanityAt.After(refreshStarted) {
+			value.Sanity = entry.status.Sanity
+		}
+		if entry.ipAddressAt.After(refreshStarted) {
+			value.IPAddress = entry.status.IPAddress
+		}
+		entry.status = value
+		entry.known = true
+		entry.fetchedAt = now
+		entry.lastUsed = now
+		shard.entries[norm] = entry
+		s.trimStatusShardLocked(shard, now)
+		shard.mu.Unlock()
+	}
+}
+
+func statusRefreshKey(serials []string) string {
+	normalized := make([]string, 0, len(serials))
+	for _, serial := range serials {
+		if norm := normalizeSerial(serial); norm != "" {
+			normalized = append(normalized, norm)
+		}
+	}
+	sort.Strings(normalized)
+	hash := sha256.Sum256([]byte(strings.Join(normalized, "\n")))
+	return hex.EncodeToString(hash[:])
+}
+
+func (s *propertyService) getSharedStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time) {
+	now := time.Now()
+	statuses, missing, stale, asOf := s.readStatusCache(serials, now)
+	if len(missing) == 0 {
+		return statuses, nil, stale, asOf
+	}
+
+	missingSet := make(map[string]struct{}, len(missing))
+	for _, serial := range missing {
+		missingSet[normalizeSerial(serial)] = struct{}{}
+	}
+	ordered := append([]string(nil), serials...)
+	sort.Slice(ordered, func(i, j int) bool { return normalizeSerial(ordered[i]) < normalizeSerial(ordered[j]) })
+	type refreshJob struct {
+		key     string
+		missing []string
+	}
+	jobs := make([]refreshJob, 0, (len(ordered)+propertyStatusBatchSize-1)/propertyStatusBatchSize)
+	for start := 0; start < len(ordered); start += propertyStatusBatchSize {
+		end := min(start+propertyStatusBatchSize, len(ordered))
+		fullBatch := ordered[start:end]
+		batchMissing := make([]string, 0, len(fullBatch))
+		for _, serial := range fullBatch {
+			if _, ok := missingSet[normalizeSerial(serial)]; ok {
+				batchMissing = append(batchMissing, serial)
+			}
+		}
+		if len(batchMissing) > 0 {
+			// The key is based on the stable authorized batch, not its transient
+			// missing subset. Equivalent principals therefore coalesce even while
+			// another request is progressively filling the shared cache.
+			jobs = append(jobs, refreshJob{key: statusRefreshKey(fullBatch), missing: batchMissing})
+		}
+	}
+
+	var errsMu sync.Mutex
+	errs := make([]models.DataQualityError, 0)
+	jobCh := make(chan refreshJob)
+	var wg sync.WaitGroup
+	for range min(propertyOWGWConcurrency, len(jobs)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				value, _, _ := s.statusSF.Do(job.key, func() (any, error) {
+					// A preceding singleflight invocation may have completed between
+					// this request's initial cache read and entry into the callback.
+					// Recheck so late equivalent callers do not repeat the OWGW batch.
+					_, stillMissing, _, _ := s.readStatusCache(job.missing, time.Now())
+					if len(stillMissing) == 0 {
+						return []models.DataQualityError(nil), nil
+					}
+					started := time.Now()
+					values, batchErrs := s.getStatuses(ctx, stillMissing, token, reqID, corrID)
+					s.mergeOWGWStatuses(values, started, time.Now())
+					return batchErrs, nil
+				})
+				batchErrs, _ := value.([]models.DataQualityError)
+				if len(batchErrs) > 0 {
+					errsMu.Lock()
+					errs = append(errs, batchErrs...)
+					errsMu.Unlock()
+				}
+			}
+		}()
+	}
+enqueueRefreshJobs:
+	for _, job := range jobs {
+		select {
+		case jobCh <- job:
+		case <-ctx.Done():
+			break enqueueRefreshJobs
+		}
+	}
+	close(jobCh)
+	wg.Wait()
+	statuses, stillMissing, staleAfter, refreshedAt := s.readStatusCache(serials, time.Now())
+	if len(stillMissing) > 0 && len(errs) == 0 {
+		errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
+	}
+	if !refreshedAt.IsZero() {
+		asOf = refreshedAt
+	}
+	return statuses, errs, staleAfter, asOf
+}
+
+func (s *propertyService) invalidateProjection(token string) {
+	key := principalCacheKey(token)
+	if key == "" {
+		return
+	}
+	s.projectionMu.Lock()
+	delete(s.projections, key)
+	s.projectionMu.Unlock()
+}
+
+func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, string, error) {
+	projection, state, err := s.getAuthorizationProjection(ctx, token, reqID, corrID)
+	if err != nil {
+		return nil, state, err
+	}
+	inventory, err := s.materializeInventory(projection)
+	if err != nil {
+		// A bounded shared cache may evict an entry referenced by an otherwise
+		// fresh principal projection. Refresh that projection once to repopulate
+		// the shared object before failing the request.
+		s.invalidateProjection(token)
+		projection, state, err = s.getAuthorizationProjection(ctx, token, reqID, corrID)
+		if err != nil {
+			return nil, state, err
+		}
+		inventory, err = s.materializeInventory(projection)
+		if err != nil {
+			return nil, "unavailable", err
+		}
+	}
+	statuses, statusErrors, statusStale, measuredAt := s.getSharedStatuses(ctx, projection.serials, token, reqID, corrID)
+	if len(statusErrors) > 0 {
 		state = "partial"
+	} else if statusStale && state == "complete" {
+		state = "stale"
 	}
-	return snapshot, state, nil
+	if measuredAt.IsZero() {
+		measuredAt = projection.fetchedAt
+	}
+	return &operationalSnapshot{
+		nodes: cloneTreeNodes(projection.nodes), inventory: inventory, statuses: statuses,
+		statusErrors: statusErrors, fetchedAt: measuredAt,
+	}, state, nil
 }
 
 func (s *propertyService) getScopeOperationalSnapshot(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*operationalSnapshot, *models.PropertyTreeNode, string, error) {
@@ -673,24 +951,9 @@ func (s *propertyService) getScopeOperationalSnapshot(ctx context.Context, scope
 		return snapshot, node, state, nil
 	}
 
-	// A newly created authorized scope may not be present in a still-fresh
-	// snapshot. Revalidate the lightweight hierarchy before forcing a costly
-	// operational refresh, so arbitrary unauthorized IDs cannot bypass caching.
-	tree, treeErr := s.GetTree(ctx, token, reqID, corrID)
-	if treeErr != nil {
-		return nil, nil, "unavailable", treeErr
-	}
-	if _, authorized := findScope(tree.Nodes, scopeType, scopeID); !authorized {
-		return nil, nil, state, models.NewApiError(404, "Not Found", "Property or venue not found in the authorized hierarchy")
-	}
-	principalKey := principalCacheKey(token)
-	if principalKey == "" {
-		return nil, nil, state, models.NewApiError(404, "Not Found", "Property or venue not found in the authorized hierarchy")
-	}
-	fullKey := principalKey + ":portfolio"
-	s.cacheMu.Lock()
-	delete(s.snapshots, fullKey)
-	s.cacheMu.Unlock()
+	// Revalidate once so a newly authorized scope is not hidden by a fresh
+	// projection, while arbitrary IDs still fail closed.
+	s.invalidateProjection(token)
 	snapshot, state, err = s.getOperationalSnapshot(ctx, token, reqID, corrID)
 	if err != nil {
 		return nil, nil, state, err

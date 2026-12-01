@@ -6,11 +6,52 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owprov"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 )
+
+func TestGetAuthorizedInventoryRetrievesAndReconcilesEveryPage(t *testing.T) {
+	var countCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/inventory" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("countOnly") == "true" {
+			countCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(models.CountOnlyResponse{Count: 501})
+			return
+		}
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		limit := 500
+		if offset == 500 {
+			limit = 1
+		}
+		tags := make([]models.InventoryTag, limit)
+		for i := range tags {
+			index := offset + i
+			tags[i] = models.InventoryTag{ID: "id-" + strconv.Itoa(index), SerialNumber: "serial-" + strconv.Itoa(index)}
+		}
+		_ = json.NewEncoder(w).Encode(models.InventoryTagListResponse{TagList: tags})
+	}))
+	defer ts.Close()
+
+	client := owprov.NewClient(testOWProvConfig(ts.URL))
+	tags, err := client.GetAuthorizedInventory(context.Background(), "token", "req", "corr")
+	if err != nil {
+		t.Fatalf("GetAuthorizedInventory returned error: %v", err)
+	}
+	if len(tags) != 501 || tags[0].SerialNumber != "serial-0" || tags[500].SerialNumber != "serial-500" {
+		t.Fatalf("unexpected authorized inventory result: count=%d first=%+v last=%+v", len(tags), tags[0], tags[len(tags)-1])
+	}
+	if countCalls.Load() != 2 {
+		t.Fatalf("expected before/after count reconciliation, got %d count calls", countCalls.Load())
+	}
+}
 
 func TestGetInventoryForScopeResolvesVenueDeviceReferences(t *testing.T) {
 	requests := make([]string, 0, 2)
