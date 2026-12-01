@@ -730,6 +730,34 @@ func TestSharedInventoryTransferRefreshesStalePrincipalProjection(t *testing.T) 
 	}
 }
 
+func TestEvictOldestSharedInventoryRemovesOverflowInOnePass(t *testing.T) {
+	base := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	entries := map[string]sharedInventoryEntry{
+		"oldest": {lastUsed: base},
+		"older":  {lastUsed: base.Add(time.Minute)},
+		"recent": {lastUsed: base.Add(2 * time.Minute)},
+		"newest": {lastUsed: base.Add(3 * time.Minute)},
+	}
+
+	evictOldestSharedInventory(entries, 2)
+
+	if len(entries) != 2 {
+		t.Fatalf("unexpected inventory size after eviction: got %d want 2", len(entries))
+	}
+	if _, ok := entries["oldest"]; ok {
+		t.Fatal("oldest inventory entry was not evicted")
+	}
+	if _, ok := entries["older"]; ok {
+		t.Fatal("second-oldest inventory entry was not evicted")
+	}
+	if _, ok := entries["recent"]; !ok {
+		t.Fatal("recent inventory entry was incorrectly evicted")
+	}
+	if _, ok := entries["newest"]; !ok {
+		t.Fatal("newest inventory entry was incorrectly evicted")
+	}
+}
+
 func TestSharedInventorySameScopeMetadataUpdateRemainsReusable(t *testing.T) {
 	tree := &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"}
 	prov := &fakePropertyProv{

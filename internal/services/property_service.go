@@ -561,6 +561,30 @@ func inventoryRecordID(tag models.InventoryTag, normalizedSerial string) string 
 	return "serial:" + normalizedSerial
 }
 
+func evictOldestSharedInventory(entries map[string]sharedInventoryEntry, excess int) {
+	if excess <= 0 {
+		return
+	}
+	if excess > len(entries) {
+		excess = len(entries)
+	}
+
+	type evictionCandidate struct {
+		key      string
+		lastUsed time.Time
+	}
+	candidates := make([]evictionCandidate, 0, len(entries))
+	for key, entry := range entries {
+		candidates = append(candidates, evictionCandidate{key: key, lastUsed: entry.lastUsed})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].lastUsed.Before(candidates[j].lastUsed)
+	})
+	for _, candidate := range candidates[:excess] {
+		delete(entries, candidate.key)
+	}
+}
+
 func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now time.Time) {
 	s.inventoryMu.Lock()
 	defer s.inventoryMu.Unlock()
@@ -583,19 +607,7 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now t
 			delete(s.inventory, key)
 		}
 	}
-	for len(s.inventory) > propertyMaxInventoryItems {
-		oldestKey := ""
-		var oldest time.Time
-		for key, entry := range s.inventory {
-			if oldestKey == "" || entry.lastUsed.Before(oldest) {
-				oldestKey, oldest = key, entry.lastUsed
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(s.inventory, oldestKey)
-	}
+	evictOldestSharedInventory(s.inventory, len(s.inventory)-propertyMaxInventoryItems)
 }
 
 func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, token, reqID, corrID string) (*authorizationProjection, error) {
