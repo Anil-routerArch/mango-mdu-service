@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
@@ -152,7 +153,11 @@ func (kc *KafkaEventConsumer) Stop() error {
 
 // ProcessMessage parses a raw Kafka message and broadcasts the resulting event to the hub.
 func (kc *KafkaEventConsumer) ProcessMessage(topic string, key, value []byte) error {
-	event, err := ParseKafkaMessage(topic, key, value)
+	return kc.processMessage(topic, key, value, time.Time{})
+}
+
+func (kc *KafkaEventConsumer) processMessage(topic string, key, value []byte, producedAt time.Time) error {
+	event, err := ParseKafkaMessageAt(topic, key, value, producedAt)
 	if err != nil {
 		kc.logger.Debug("skipping unparseable kafka message", "topic", topic, "error", err)
 		return err
@@ -179,6 +184,6 @@ func (kc *KafkaEventConsumer) handleKafkaMessage(ctx context.Context, msg *kafka
 	if msg == nil {
 		return nil
 	}
-	_ = kc.ProcessMessage(msg.Topic, msg.Key, msg.Value)
+	_ = kc.processMessage(msg.Topic, msg.Key, msg.Value, msg.Timestamp)
 	return nil
 }

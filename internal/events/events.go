@@ -9,9 +9,10 @@ import (
 
 // Supported Kafka topic names produced by OWGW.
 const (
-	TopicConnection  = "connection"
-	TopicState       = "state"
-	TopicHealthcheck = "healthcheck"
+	TopicConnection    = "connection"
+	TopicState         = "state"
+	TopicHealthcheck   = "healthcheck"
+	maxEventFutureSkew = 5 * time.Minute
 )
 
 // SystemHeader represents the system info wrapper produced by OWGW KafkaManager.
@@ -28,17 +29,33 @@ type KafkaEnvelope struct {
 
 // DeviceEvent represents a normalized real-time device event pushed to UI clients.
 type DeviceEvent struct {
-	Type         string    `json:"type"` // "connection", "state", "healthcheck"
-	SerialNumber string    `json:"serialNumber"`
-	Timestamp    int64     `json:"timestamp"`
-	Connected    *bool     `json:"connected,omitempty"`
-	ConnectionIP string    `json:"connectionIp,omitempty"`
-	Firmware     string    `json:"firmware,omitempty"`
-	MemoryFree   uint64    `json:"memoryFree,omitempty"`
-	MemoryTotal  uint64    `json:"memoryTotal,omitempty"`
-	MemoryPct    float64   `json:"memoryPct,omitempty"`
-	Load         []float64 `json:"load,omitempty"`
-	Sanity       *int      `json:"sanity,omitempty"`
+	Type         string `json:"type"` // "connection", "state", "healthcheck"
+	SerialNumber string `json:"serialNumber"`
+	Timestamp    int64  `json:"timestamp"`
+	// SourceTimestampValid is internal provenance metadata. Timestamp remains
+	// populated for clients even when the source timestamp was missing or invalid.
+	SourceTimestampValid bool      `json:"-"`
+	Connected            *bool     `json:"connected,omitempty"`
+	ConnectionIP         string    `json:"connectionIp,omitempty"`
+	Firmware             string    `json:"firmware,omitempty"`
+	MemoryFree           uint64    `json:"memoryFree,omitempty"`
+	MemoryTotal          uint64    `json:"memoryTotal,omitempty"`
+	MemoryPct            float64   `json:"memoryPct,omitempty"`
+	Load                 []float64 `json:"load,omitempty"`
+	Sanity               *int      `json:"sanity,omitempty"`
+}
+
+func normalizeEventTimestamp(source int64, producedAt, ingestedAt time.Time) (int64, bool) {
+	if source > 0 {
+		observedAt := time.Unix(source, 0)
+		if !observedAt.After(ingestedAt.Add(maxEventFutureSkew)) {
+			return source, true
+		}
+	}
+	if !producedAt.IsZero() && producedAt.Unix() > 0 && !producedAt.After(ingestedAt.Add(maxEventFutureSkew)) {
+		return producedAt.Unix(), true
+	}
+	return ingestedAt.Unix(), false
 }
 
 type connectionPayload struct {
@@ -50,6 +67,12 @@ type connectionPayload struct {
 		SerialNumber string `json:"serialNumber"`
 		Timestamp    int64  `json:"timestamp"`
 	} `json:"disconnection"`
+	Ping *struct {
+		SerialNumber string `json:"serialNumber"`
+		Firmware     string `json:"firmware"`
+		ConnectionIP string `json:"connectionIp"`
+		Timestamp    int64  `json:"timestamp"`
+	} `json:"ping"`
 }
 
 type statePayload struct {
@@ -83,6 +106,12 @@ func NormalizeSerial(s string) string {
 
 // ParseKafkaMessage parses a raw Kafka message into a normalized DeviceEvent.
 func ParseKafkaMessage(topic string, key, value []byte) (*DeviceEvent, error) {
+	return ParseKafkaMessageAt(topic, key, value, time.Time{})
+}
+
+// ParseKafkaMessageAt parses a Kafka message and uses producedAt as the
+// trustworthy fallback when an OWGW payload does not carry its own timestamp.
+func ParseKafkaMessageAt(topic string, key, value []byte, producedAt time.Time) (*DeviceEvent, error) {
 	if len(value) == 0 {
 		return nil, fmt.Errorf("empty kafka message payload")
 	}
@@ -100,44 +129,45 @@ func ParseKafkaMessage(topic string, key, value []byte) (*DeviceEvent, error) {
 
 	switch {
 	case strings.Contains(topicLower, TopicConnection):
-		return parseConnectionEvent(keySerial, payloadBytes)
+		return parseConnectionEvent(keySerial, payloadBytes, producedAt)
 	case strings.Contains(topicLower, TopicState):
-		return parseStateEvent(keySerial, payloadBytes)
+		return parseStateEvent(keySerial, payloadBytes, producedAt)
 	case strings.Contains(topicLower, TopicHealthcheck):
-		return parseHealthcheckEvent(keySerial, payloadBytes)
+		return parseHealthcheckEvent(keySerial, payloadBytes, producedAt)
 	default:
 		return nil, fmt.Errorf("unsupported topic: %s", topic)
 	}
 }
 
-func parseConnectionEvent(keySerial string, data []byte) (*DeviceEvent, error) {
+func parseConnectionEvent(keySerial string, data []byte, producedAt time.Time) (*DeviceEvent, error) {
 	var p connectionPayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal connection payload: %w", err)
 	}
 
-	event := &DeviceEvent{
-		Type:      "connection",
-		Timestamp: time.Now().Unix(),
-	}
+	event := &DeviceEvent{Type: "connection"}
+	sourceTimestamp := p.Timestamp
 
 	if p.Disconnection != nil {
 		dis := false
 		event.Connected = &dis
 		event.SerialNumber = NormalizeSerial(p.Disconnection.SerialNumber)
-		if p.Disconnection.Timestamp > 0 {
-			event.Timestamp = p.Disconnection.Timestamp
-		}
+		sourceTimestamp = p.Disconnection.Timestamp
+	} else if p.Ping != nil {
+		conn := true
+		event.Connected = &conn
+		event.SerialNumber = NormalizeSerial(p.Ping.SerialNumber)
+		event.ConnectionIP = p.Ping.ConnectionIP
+		event.Firmware = p.Ping.Firmware
+		sourceTimestamp = p.Ping.Timestamp
 	} else {
 		conn := true
 		event.Connected = &conn
 		event.SerialNumber = NormalizeSerial(p.SerialNumber)
 		event.ConnectionIP = p.ConnectionIP
 		event.Firmware = p.Firmware
-		if p.Timestamp > 0 {
-			event.Timestamp = p.Timestamp
-		}
 	}
+	event.Timestamp, event.SourceTimestampValid = normalizeEventTimestamp(sourceTimestamp, producedAt, time.Now())
 
 	if event.SerialNumber == "" {
 		event.SerialNumber = keySerial
@@ -150,7 +180,7 @@ func parseConnectionEvent(keySerial string, data []byte) (*DeviceEvent, error) {
 	return event, nil
 }
 
-func parseStateEvent(keySerial string, data []byte) (*DeviceEvent, error) {
+func parseStateEvent(keySerial string, data []byte, producedAt time.Time) (*DeviceEvent, error) {
 	var p statePayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal state payload: %w", err)
@@ -167,15 +197,11 @@ func parseStateEvent(keySerial string, data []byte) (*DeviceEvent, error) {
 	event := &DeviceEvent{
 		Type:         "state",
 		SerialNumber: serial,
-		Timestamp:    p.State.Timestamp,
 		MemoryFree:   p.State.Unit.Memory.Free,
 		MemoryTotal:  p.State.Unit.Memory.Total,
 		Load:         p.State.Unit.Load,
 	}
-
-	if event.Timestamp <= 0 {
-		event.Timestamp = time.Now().Unix()
-	}
+	event.Timestamp, event.SourceTimestampValid = normalizeEventTimestamp(p.State.Timestamp, producedAt, time.Now())
 
 	if event.MemoryTotal > 0 {
 		used := event.MemoryTotal - event.MemoryFree
@@ -185,7 +211,7 @@ func parseStateEvent(keySerial string, data []byte) (*DeviceEvent, error) {
 	return event, nil
 }
 
-func parseHealthcheckEvent(keySerial string, data []byte) (*DeviceEvent, error) {
+func parseHealthcheckEvent(keySerial string, data []byte, producedAt time.Time) (*DeviceEvent, error) {
 	var p healthcheckPayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal healthcheck payload: %w", err)
@@ -202,13 +228,9 @@ func parseHealthcheckEvent(keySerial string, data []byte) (*DeviceEvent, error) 
 	event := &DeviceEvent{
 		Type:         "healthcheck",
 		SerialNumber: serial,
-		Timestamp:    p.Recorded,
 		Sanity:       p.Sanity,
 	}
-
-	if event.Timestamp <= 0 {
-		event.Timestamp = time.Now().Unix()
-	}
+	event.Timestamp, event.SourceTimestampValid = normalizeEventTimestamp(p.Recorded, producedAt, time.Now())
 
 	return event, nil
 }

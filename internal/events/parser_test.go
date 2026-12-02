@@ -2,6 +2,7 @@ package events_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/routerarchitects/mango-mdu-service/internal/events"
 )
@@ -41,6 +42,9 @@ func TestParseConnectionEvent_Connect(t *testing.T) {
 	if event.Timestamp != 1729850000 {
 		t.Errorf("expected timestamp 1729850000, got %d", event.Timestamp)
 	}
+	if !event.SourceTimestampValid {
+		t.Error("expected source timestamp to be marked valid")
+	}
 }
 
 func TestParseConnectionEvent_Disconnect(t *testing.T) {
@@ -71,6 +75,34 @@ func TestParseConnectionEvent_Disconnect(t *testing.T) {
 	}
 	if event.Timestamp != 1729851000 {
 		t.Errorf("expected timestamp 1729851000, got %d", event.Timestamp)
+	}
+}
+
+func TestParseConnectionEvent_PingProvidesOrderedConnectivityEvidence(t *testing.T) {
+	raw := `{
+		"system": {"id": 1, "host": "owgw.example.com"},
+		"payload": {
+			"ping": {
+				"serialNumber": "24:F5:A2:01:B1:A0",
+				"firmware": "OpenWrt 21.02-SNAPSHOT",
+				"connectionIp": "192.168.1.100",
+				"timestamp": 1729852000
+			}
+		}
+	}`
+
+	event, err := events.ParseKafkaMessage("connection", []byte("24f5a201b1a0"), []byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if event.Connected == nil || !*event.Connected {
+		t.Fatal("expected ping to provide connected=true evidence")
+	}
+	if event.SerialNumber != "24f5a201b1a0" || event.ConnectionIP != "192.168.1.100" {
+		t.Fatalf("unexpected normalized ping event: %+v", event)
+	}
+	if event.Timestamp != 1729852000 || !event.SourceTimestampValid {
+		t.Fatalf("ping timestamp was not preserved as trusted evidence: %+v", event)
 	}
 }
 
@@ -146,6 +178,7 @@ func TestParseHealthcheckEvent_Success(t *testing.T) {
 }
 
 func TestParseKafkaMessage_SerialFallbackFromKey(t *testing.T) {
+	before := time.Now().Unix()
 	raw := `{
 		"payload": {
 			"state": {
@@ -162,6 +195,52 @@ func TestParseKafkaMessage_SerialFallbackFromKey(t *testing.T) {
 	}
 	if event.SerialNumber != "aabbccddeeff" {
 		t.Errorf("expected serial to fallback to key 'aabbccddeeff', got %q", event.SerialNumber)
+	}
+	if event.SourceTimestampValid {
+		t.Error("missing source timestamp must be marked untrusted")
+	}
+	if event.Timestamp < before || event.Timestamp > time.Now().Unix() {
+		t.Fatalf("missing timestamp did not use ingestion time: %d", event.Timestamp)
+	}
+}
+
+func TestParseKafkaMessage_FutureTimestampFallsBackToIngestionTime(t *testing.T) {
+	before := time.Now().Unix()
+	raw := `{
+		"payload": {
+			"serial": "24f5a201b1a0",
+			"sanity": 95,
+			"recorded": 9999999999
+		}
+	}`
+
+	event, err := events.ParseKafkaMessage("healthcheck", []byte("24f5a201b1a0"), []byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if event.SourceTimestampValid {
+		t.Error("unreasonable future timestamp must be marked untrusted")
+	}
+	if event.Timestamp < before || event.Timestamp > time.Now().Unix() {
+		t.Fatalf("invalid future timestamp did not use ingestion time: %d", event.Timestamp)
+	}
+}
+
+func TestParseKafkaMessage_UsesKafkaProducerTimestampWhenPayloadTimestampMissing(t *testing.T) {
+	producedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	raw := `{
+		"payload": {
+			"serial": "24f5a201b1a0",
+			"sanity": 95
+		}
+	}`
+
+	event, err := events.ParseKafkaMessageAt("healthcheck", []byte("24f5a201b1a0"), []byte(raw), producedAt)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if event.Timestamp != producedAt.Unix() || !event.SourceTimestampValid {
+		t.Fatalf("Kafka producer timestamp was not used as trusted fallback: %+v", event)
 	}
 }
 

@@ -126,6 +126,13 @@ type fakePropertyGW struct {
 	delay       time.Duration
 }
 
+func testDeviceStatusUpdate(eventType, serial string, connected *bool, sanity *float64, ipAddress string) DeviceStatusUpdate {
+	return DeviceStatusUpdate{
+		EventType: eventType, SerialNumber: serial, Connected: connected,
+		Sanity: sanity, IPAddress: ipAddress, ObservedAt: time.Now().Truncate(time.Second), SourceTimestampValid: true,
+	}
+}
+
 func (f *fakePropertyGW) GetDevicesStatus(ctx context.Context, serials []string, _ string, _ string, _ string) ([]models.GatewayDeviceStatus, error) {
 	f.mu.Lock()
 	f.calls++
@@ -809,6 +816,59 @@ func TestSharedInventoryTransferRefreshesStalePrincipalProjection(t *testing.T) 
 	}
 }
 
+func TestSharedInventoryRejectsOlderStartedTransferRefreshCompletingLast(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-time.Second)
+	newerStored := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Refresh B starts after A and observes the authoritative transfer to P2.
+	go func() {
+		defer wg.Done()
+		impl.storeSharedInventory([]models.InventoryTag{{
+			ID: "inventory-1", SerialNumber: "aa", Name: "Transferred AP", Entity: "property-p2",
+		}}, base.Add(100*time.Millisecond), base.Add(200*time.Millisecond))
+		close(newerStored)
+	}()
+
+	// Refresh A started first with P1, but its response completes after B.
+	go func() {
+		defer wg.Done()
+		<-newerStored
+		impl.storeSharedInventory([]models.InventoryTag{{
+			ID: "inventory-1", SerialNumber: "aa", Name: "Stale AP", Entity: "property-p1",
+		}}, base, base.Add(300*time.Millisecond))
+	}()
+	wg.Wait()
+
+	impl.inventoryMu.Lock()
+	entry := impl.inventory["aa"]
+	impl.inventoryMu.Unlock()
+	if entry.scopeKey != "property:property-p2" || entry.tag.Name != "Transferred AP" {
+		t.Fatalf("older refresh overwrote transferred inventory assignment: %+v", entry)
+	}
+	if !entry.refreshStartedAt.Equal(base.Add(100 * time.Millisecond)) {
+		t.Fatalf("newer refresh ordering marker was not retained: %+v", entry)
+	}
+
+	staleProjection := &authorizationProjection{assignments: map[string]scopeAssignment{
+		"aa": {scopeKey: "property:property-p1", recordID: "inventory-1"},
+	}}
+	if inventory, err := impl.materializeInventory(staleProjection); err == nil || inventory != nil {
+		t.Fatalf("stale P1 projection must fail closed against authoritative P2 cache: inventory=%+v err=%v", inventory, err)
+	}
+
+	currentProjection := &authorizationProjection{assignments: map[string]scopeAssignment{
+		"aa": {entityID: "property-p2", scopeKey: "property:property-p2", recordID: "inventory-1"},
+	}}
+	inventory, err := impl.materializeInventory(currentProjection)
+	if err != nil || inventory["aa"].Entity != "property-p2" {
+		t.Fatalf("current P2 projection did not materialize: inventory=%+v err=%v", inventory, err)
+	}
+}
+
 func TestEvictOldestSharedInventoryRemovesOverflowInOnePass(t *testing.T) {
 	base := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
 	entries := map[string]sharedInventoryEntry{
@@ -986,7 +1046,7 @@ func TestKafkaStatusPatchesDoNotOverwriteAbsentFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	service.UpdateDeviceStatus("state", "aa", nil, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "aa", nil, nil, ""))
 	result, err := service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
 		t.Fatal(err)
@@ -996,13 +1056,210 @@ func TestKafkaStatusPatchesDoNotOverwriteAbsentFields(t *testing.T) {
 		t.Fatalf("state event overwrote cached availability or sanity: %+v", device)
 	}
 
-	service.UpdateDeviceStatus("healthcheck", "aa", nil, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("healthcheck", "aa", nil, nil, ""))
 	result, err = service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Nodes[0].Devices[0].Sanity != nil {
 		t.Fatalf("healthcheck without sanity must clear the cached measurement: %+v", result.Nodes[0].Devices[0])
+	}
+}
+
+func TestKafkaSourceTimestampsOrderFieldsAndKeepIngestionTimeSeparate(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	older := base
+	newer := base.Add(time.Minute)
+	ingestionStarted := time.Now()
+
+	disconnected := false
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &disconnected,
+		IPAddress: "192.0.2.20", ObservedAt: newer, SourceTimestampValid: true,
+	})
+	newSanity := 95.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "healthcheck", SerialNumber: "aa", Sanity: &newSanity,
+		ObservedAt: newer, SourceTimestampValid: true,
+	})
+
+	connected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected,
+		IPAddress: "192.0.2.10", ObservedAt: older, SourceTimestampValid: true,
+	})
+	oldSanity := 20.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "healthcheck", SerialNumber: "aa", Sanity: &oldSanity,
+		ObservedAt: older, SourceTimestampValid: true,
+	})
+
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.status.Connected || entry.status.IPAddress != "192.0.2.20" || entry.status.Sanity == nil || *entry.status.Sanity != newSanity {
+		t.Fatalf("older Kafka events overwrote newer fields: %+v", entry)
+	}
+	if !entry.connectedAt.Equal(newer) || !entry.sanityAt.Equal(newer) || !entry.ipAddressAt.Equal(newer) {
+		t.Fatalf("field source timestamps were not retained: %+v", entry)
+	}
+	if entry.lastUsed.Before(ingestionStarted) {
+		t.Fatalf("cache eviction timestamp used source time instead of ingestion time: %+v", entry)
+	}
+
+	// Equal source timestamps use deterministic last-ingested behavior so two
+	// legitimate changes within the source's one-second precision are not lost.
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected,
+		ObservedAt: newer, SourceTimestampValid: true,
+	})
+	shard.mu.RLock()
+	entry = shard.entries["aa"]
+	shard.mu.RUnlock()
+	if !entry.status.Connected {
+		t.Fatalf("equal-timestamp later event did not win: %+v", entry)
+	}
+}
+
+func TestUntrustedKafkaTimestampCannotOverwriteTrustedField(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	observedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	disconnected := false
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &disconnected,
+		ObservedAt: observedAt, SourceTimestampValid: true,
+	})
+
+	connected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected,
+		ObservedAt: time.Now(), SourceTimestampValid: false,
+	})
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	trustedEntry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if trustedEntry.status.Connected || !trustedEntry.connectedAtTrusted {
+		t.Fatalf("untrusted event overwrote trusted connection state: %+v", trustedEntry)
+	}
+
+	// An untrusted timestamp may initialize an otherwise unknown field; further
+	// untrusted events are ordered by their local ingestion timestamps.
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "bb", Connected: &connected,
+		SourceTimestampValid: false,
+	})
+	shard = impl.statusShard("bb")
+	shard.mu.RLock()
+	untrustedEntry := shard.entries["bb"]
+	shard.mu.RUnlock()
+	if !untrustedEntry.known || !untrustedEntry.status.Connected || untrustedEntry.connectedAtTrusted {
+		t.Fatalf("untrusted event did not deterministically initialize unknown state: %+v", untrustedEntry)
+	}
+}
+
+func TestKafkaAndOWGWFieldOrderingUsesObservationProvenance(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	refreshStarted := base.Add(2 * time.Minute)
+	refreshCompleted := refreshStarted.Add(time.Second)
+
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: false},
+	}, refreshStarted, refreshCompleted)
+	olderConnected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &olderConnected,
+		ObservedAt: base.Add(time.Minute), SourceTimestampValid: true,
+	})
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.status.Connected {
+		t.Fatalf("Kafka event older than OWGW refresh overwrote authoritative state: %+v", entry)
+	}
+
+	newerObservedAt := base.Add(3 * time.Minute)
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &olderConnected,
+		ObservedAt: newerObservedAt, SourceTimestampValid: true,
+	})
+	shard.mu.RLock()
+	entry = shard.entries["aa"]
+	shard.mu.RUnlock()
+	if !entry.status.Connected || !entry.connectedAt.Equal(newerObservedAt) {
+		t.Fatalf("Kafka event newer than OWGW refresh was not applied: %+v", entry)
+	}
+
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "bb", Connected: &olderConnected,
+		ObservedAt: newerObservedAt, SourceTimestampValid: true,
+	})
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"bb": {SerialNumber: "bb", Connected: false},
+	}, refreshStarted, refreshCompleted)
+	shard = impl.statusShard("bb")
+	shard.mu.RLock()
+	entry = shard.entries["bb"]
+	shard.mu.RUnlock()
+	if !entry.status.Connected || !entry.connectedAt.Equal(newerObservedAt) {
+		t.Fatalf("OWGW refresh overwrote a newer Kafka observation: %+v", entry)
+	}
+}
+
+func TestHealthcheckUpdatesSanityWithoutChangingOfflineAvailability(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-time.Minute).Truncate(time.Second)
+	disconnected := false
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &disconnected,
+		ObservedAt: base, SourceTimestampValid: true,
+	})
+	sanity := 97.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "healthcheck", SerialNumber: "aa", Sanity: &sanity,
+		ObservedAt: base.Add(30 * time.Second), SourceTimestampValid: true,
+	})
+
+	statuses, missing, _, _, _ := impl.readStatusCache([]string{"aa"}, time.Now())
+	status, ok := statuses["aa"]
+	if !ok || status.Connected {
+		t.Fatalf("healthcheck changed explicit Offline availability: %+v", statuses)
+	}
+	if status.Sanity == nil || *status.Sanity != sanity {
+		t.Fatalf("healthcheck sanity was not retained while Offline: %+v", status)
+	}
+	if len(missing) != 1 {
+		t.Fatalf("status without authoritative fetchedAt should still reconcile with OWGW: %v", missing)
+	}
+}
+
+func TestSanityAndIPDoNotExtendConnectivityFreshness(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	staleConnectionAt := time.Now().Add(-propertyMaxStaleAge - time.Second).Truncate(time.Second)
+	connected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected,
+		ObservedAt: staleConnectionAt, SourceTimestampValid: true,
+	})
+	sanity := 88.0
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("healthcheck", "aa", nil, &sanity, ""))
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "aa", nil, nil, "192.0.2.10"))
+
+	statuses, missing, _, _, _ := impl.readStatusCache([]string{"aa"}, time.Now())
+	if _, exists := statuses["aa"]; exists {
+		t.Fatalf("recent sanity/IP incorrectly extended stale connectivity: %+v", statuses["aa"])
+	}
+	if len(missing) != 1 || normalizeSerial(missing[0]) != "aa" {
+		t.Fatalf("stale connectivity was not scheduled for OWGW reconciliation: %v", missing)
 	}
 }
 
@@ -1023,7 +1280,7 @@ func TestKafkaConnectionRecoversAuthorizedUnknownDevice(t *testing.T) {
 	}
 
 	connected := true
-	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "192.0.2.10")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "aa", &connected, nil, "192.0.2.10"))
 	result, err = service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
 		t.Fatal(err)
@@ -1033,7 +1290,7 @@ func TestKafkaConnectionRecoversAuthorizedUnknownDevice(t *testing.T) {
 	}
 
 	connected = false
-	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "aa", &connected, nil, ""))
 	result, err = service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
 		t.Fatal(err)
@@ -1128,7 +1385,7 @@ func TestKafkaConnectionClearsNegativeStatusAndRemainsVisibleDuringReconciliatio
 	}
 
 	connected := true
-	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "192.0.2.10")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "aa", &connected, nil, "192.0.2.10"))
 	result, err := service.GetMap(ctx, "token", "req-2", "corr-2")
 	if err != nil {
 		t.Fatal(err)
@@ -1303,10 +1560,10 @@ func TestKafkaNonConnectionEventCannotInitializeAvailabilityOrUnauthorizedDevice
 	}
 
 	sanity := 42.0
-	service.UpdateDeviceStatus("healthcheck", "aa", nil, &sanity, "")
-	service.UpdateDeviceStatus("state", "aa", nil, nil, "192.0.2.10")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("healthcheck", "aa", nil, &sanity, ""))
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "aa", nil, nil, "192.0.2.10"))
 	unauthorizedConnected := true
-	service.UpdateDeviceStatus("connection", "bb", &unauthorizedConnected, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "bb", &unauthorizedConnected, nil, ""))
 
 	result, err := service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
@@ -1332,7 +1589,7 @@ func TestRecentKafkaConnectionRecoversMissingStatusDuringSnapshotRefresh(t *test
 	}
 	service := NewPropertyService(prov, &fakePropertyGW{})
 	connected := true
-	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "aa", &connected, nil, ""))
 
 	result, err := service.GetMap(context.Background(), "token", "req", "corr")
 	if err != nil {
@@ -1350,7 +1607,7 @@ func TestExpiredKafkaConnectionDoesNotRecoverMissingStatus(t *testing.T) {
 	}
 	service := NewPropertyService(prov, &fakePropertyGW{})
 	connected := true
-	service.UpdateDeviceStatus("connection", "aa", &connected, nil, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("connection", "aa", &connected, nil, ""))
 	impl := service.(*propertyService)
 	shard := impl.statusShard("aa")
 	shard.mu.Lock()
@@ -1388,7 +1645,7 @@ func TestKafkaPatchDoesNotOverwriteNewerOWGWStatus(t *testing.T) {
 	}
 
 	// 1. Kafka event sets IP to 192.168.1.10
-	service.UpdateDeviceStatus("state", "aa", nil, nil, "192.168.1.10")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "aa", nil, nil, "192.168.1.10"))
 	res, err := service.GetDevices(ctx, "property", "property-a", "token", "req", "corr", models.ScopedDevicesQuery{PageSize: 25})
 	if err != nil {
 		t.Fatal(err)
@@ -1426,7 +1683,7 @@ func TestKafkaPatchDoesNotOverwriteNewerOWGWStatus(t *testing.T) {
 
 	// 3. New Kafka healthcheck event arrives containing ONLY sanity (sanity = 98, NO IP)
 	sanityVal := 98.0
-	service.UpdateDeviceStatus("healthcheck", "aa", nil, &sanityVal, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("healthcheck", "aa", nil, &sanityVal, ""))
 
 	// 4. Verify that sanity was updated, and the newer OWGW IP (192.168.1.20) was NOT overwritten by the old Kafka patch (192.168.1.10)
 	res, err = service.GetDevices(ctx, "property", "property-a", "token", "req", "corr", models.ScopedDevicesQuery{PageSize: 25})
@@ -1477,7 +1734,7 @@ func TestKafkaHealthchecksDoNotSuppressAuthoritativeOWGWRefresh(t *testing.T) {
 	// A recent healthcheck must update its field without making the complete
 	// OWGW record appear freshly reconciled.
 	latestSanity := 95.0
-	service.UpdateDeviceStatus("healthcheck", "aa", nil, &latestSanity, "")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("healthcheck", "aa", nil, &latestSanity, ""))
 
 	result, err := service.GetMap(ctx, "token", "req", "corr")
 	if err != nil {
@@ -1497,7 +1754,7 @@ func TestKafkaHealthchecksDoNotSuppressAuthoritativeOWGWRefresh(t *testing.T) {
 func TestSharedStatusCachePrunesIdleEntries(t *testing.T) {
 	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
 	impl := service.(*propertyService)
-	service.UpdateDeviceStatus("state", "olddevice", nil, nil, "10.0.0.1")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "olddevice", nil, nil, "10.0.0.1"))
 	shard := impl.statusShard("olddevice")
 	shard.mu.Lock()
 	entry := shard.entries["olddevice"]
@@ -1515,7 +1772,7 @@ func TestSharedStatusCachePrunesIdleEntries(t *testing.T) {
 func TestSharedStatusCacheSkipsIdleScanUntilCleanupInterval(t *testing.T) {
 	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
 	impl := service.(*propertyService)
-	service.UpdateDeviceStatus("state", "olddevice", nil, nil, "10.0.0.1")
+	service.UpdateDeviceStatus(testDeviceStatusUpdate("state", "olddevice", nil, nil, "10.0.0.1"))
 	shard := impl.statusShard("olddevice")
 
 	shard.mu.Lock()

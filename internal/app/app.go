@@ -212,7 +212,15 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 			s := float64(*event.Sanity)
 			sanity = &s
 		}
-		propertyService.UpdateDeviceStatus(event.Type, event.SerialNumber, event.Connected, sanity, event.ConnectionIP)
+		propertyService.UpdateDeviceStatus(services.DeviceStatusUpdate{
+			EventType:            event.Type,
+			SerialNumber:         event.SerialNumber,
+			Connected:            event.Connected,
+			Sanity:               sanity,
+			IPAddress:            event.ConnectionIP,
+			ObservedAt:           time.Unix(event.Timestamp, 0),
+			SourceTimestampValid: event.SourceTimestampValid,
+		})
 	})
 
 	// 8. Assemble Fiber HTTP apps module

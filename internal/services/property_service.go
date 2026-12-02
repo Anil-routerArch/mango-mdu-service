@@ -29,6 +29,7 @@ const (
 	propertyCacheIdleAge          = 10 * time.Minute
 	propertyStatusCleanupInterval = 60 * time.Second
 	propertyAggregationTimeout    = 10 * time.Second
+	propertyMaxEventFutureSkew    = 5 * time.Minute
 	propertyDefaultStatusShards   = 64
 	propertyMaxStatusShards       = 1024
 )
@@ -41,7 +42,20 @@ type PropertyService interface {
 	GetPortfolio(ctx context.Context, token, reqID, corrID string) (*models.PropertyPortfolioResponse, error)
 	GetOverview(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*models.ScopeOverviewResponse, error)
 	GetDevices(ctx context.Context, scopeType, scopeID, token, reqID, corrID string, query models.ScopedDevicesQuery) (*models.ScopedDevicesResponse, error)
-	UpdateDeviceStatus(eventType, serial string, connected *bool, sanity *float64, ipAddress string)
+	UpdateDeviceStatus(update DeviceStatusUpdate)
+}
+
+// DeviceStatusUpdate carries one normalized Kafka observation into the shared
+// operational cache. ObservedAt is source time when SourceTimestampValid is
+// true; cache ingestion and eviction always use the local receipt time.
+type DeviceStatusUpdate struct {
+	EventType            string
+	SerialNumber         string
+	Connected            *bool
+	Sanity               *float64
+	IPAddress            string
+	ObservedAt           time.Time
+	SourceTimestampValid bool
 }
 
 func mapAvailability(serial string, statuses map[string]models.GatewayDeviceStatus) string {
@@ -370,11 +384,12 @@ type authorizationProjection struct {
 }
 
 type sharedInventoryEntry struct {
-	tag       models.InventoryTag
-	scopeKey  string
-	recordID  string
-	fetchedAt time.Time
-	lastUsed  time.Time
+	tag              models.InventoryTag
+	scopeKey         string
+	recordID         string
+	refreshStartedAt time.Time
+	fetchedAt        time.Time
+	lastUsed         time.Time
 }
 
 type sharedStatusEntry struct {
@@ -385,8 +400,11 @@ type sharedStatusEntry struct {
 	lastUsed               time.Time
 	authoritativeStartedAt time.Time
 	connectedAt            time.Time
+	connectedAtTrusted     bool
 	sanityAt               time.Time
+	sanityAtTrusted        bool
 	ipAddressAt            time.Time
+	ipAddressAtTrusted     bool
 }
 
 type statusCacheShard struct {
@@ -461,46 +479,69 @@ func (s *propertyService) trimStatusShardLocked(shard *statusCacheShard, now tim
 	}
 }
 
+func normalizeDeviceEventTime(update DeviceStatusUpdate, ingestedAt time.Time) (time.Time, bool) {
+	if !update.SourceTimestampValid || update.ObservedAt.IsZero() || update.ObservedAt.Unix() <= 0 || update.ObservedAt.After(ingestedAt.Add(propertyMaxEventFutureSkew)) {
+		return ingestedAt, false
+	}
+	return update.ObservedAt.UTC(), true
+}
+
+func shouldApplyDeviceEvent(currentAt time.Time, currentTrusted bool, incomingAt time.Time, incomingTrusted bool) bool {
+	if currentAt.IsZero() {
+		return true
+	}
+	if currentTrusted != incomingTrusted {
+		return incomingTrusted
+	}
+	// Source timestamps have second-level precision. For equal timestamps the
+	// later-ingested event wins, preserving Kafka order for same-second changes.
+	return !incomingAt.Before(currentAt)
+}
+
 // UpdateDeviceStatus updates one shared status entry. Authorization is never
 // inferred from this cache; every Property response is intersected with its
 // caller-specific OWPROV inventory projection before reading the entry.
-func (s *propertyService) UpdateDeviceStatus(eventType, serial string, connected *bool, sanity *float64, ipAddress string) {
-	norm := normalizeSerial(serial)
+func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
+	norm := normalizeSerial(update.SerialNumber)
 	if norm == "" {
 		return
 	}
-	now := time.Now()
+	ingestedAt := time.Now()
+	observedAt, trusted := normalizeDeviceEventTime(update, ingestedAt)
 	shard := s.statusShard(norm)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	entry := shard.entries[norm]
 	if entry.status.SerialNumber == "" {
-		entry.status.SerialNumber = serial
+		entry.status.SerialNumber = update.SerialNumber
 	}
 	changed := false
-	if connected != nil {
-		entry.status.Connected = *connected
-		entry.connectedAt = now
+	if update.Connected != nil && shouldApplyDeviceEvent(entry.connectedAt, entry.connectedAtTrusted, observedAt, trusted) {
+		entry.status.Connected = *update.Connected
+		entry.connectedAt = observedAt
+		entry.connectedAtTrusted = trusted
 		entry.known = true
 		entry.missingAt = time.Time{}
 		changed = true
 	}
-	if eventType == "healthcheck" {
-		entry.status.Sanity = sanity
-		entry.sanityAt = now
+	if update.EventType == "healthcheck" && shouldApplyDeviceEvent(entry.sanityAt, entry.sanityAtTrusted, observedAt, trusted) {
+		entry.status.Sanity = update.Sanity
+		entry.sanityAt = observedAt
+		entry.sanityAtTrusted = trusted
 		changed = true
 	}
-	if ipAddress != "" {
-		entry.status.IPAddress = ipAddress
-		entry.ipAddressAt = now
+	if update.IPAddress != "" && shouldApplyDeviceEvent(entry.ipAddressAt, entry.ipAddressAtTrusted, observedAt, trusted) {
+		entry.status.IPAddress = update.IPAddress
+		entry.ipAddressAt = observedAt
+		entry.ipAddressAtTrusted = trusted
 		changed = true
 	}
 	if !changed {
 		return
 	}
-	entry.lastUsed = now
+	entry.lastUsed = ingestedAt
 	shard.entries[norm] = entry
-	s.trimStatusShardLocked(shard, now)
+	s.trimStatusShardLocked(shard, ingestedAt)
 }
 
 func scopeCacheKey(scopeType, id string) string {
@@ -586,7 +627,7 @@ func evictOldestSharedInventory(entries map[string]sharedInventoryEntry, excess 
 	}
 }
 
-func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now time.Time) {
+func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, refreshStarted, now time.Time) {
 	s.inventoryMu.Lock()
 	defer s.inventoryMu.Unlock()
 	for _, tag := range tags {
@@ -594,13 +635,20 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now t
 		if norm == "" {
 			continue
 		}
+		// Authorization projections for different principals can refresh the
+		// same Device concurrently. Never let an earlier-started OWPROV request
+		// replace an assignment observed by a later-started request.
+		if current, exists := s.inventory[norm]; exists && current.refreshStartedAt.After(refreshStarted) {
+			continue
+		}
 		scopeType, scopeID := inventoryScope(tag)
 		s.inventory[norm] = sharedInventoryEntry{
-			tag:       minimalSharedInventoryTag(tag),
-			scopeKey:  scopeCacheKey(scopeType, scopeID),
-			recordID:  inventoryRecordID(tag, norm),
-			fetchedAt: now,
-			lastUsed:  now,
+			tag:              minimalSharedInventoryTag(tag),
+			scopeKey:         scopeCacheKey(scopeType, scopeID),
+			recordID:         inventoryRecordID(tag, norm),
+			refreshStartedAt: refreshStarted,
+			fetchedAt:        now,
+			lastUsed:         now,
 		}
 	}
 	for key, entry := range s.inventory {
@@ -612,6 +660,7 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, now t
 }
 
 func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, token, reqID, corrID string) (*authorizationProjection, error) {
+	refreshStarted := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
 	defer cancel()
 
@@ -659,7 +708,7 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	}
 	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
 	now := time.Now()
-	s.storeSharedInventory(authorizedTags, now)
+	s.storeSharedInventory(authorizedTags, refreshStarted, now)
 	return &authorizationProjection{nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
 
@@ -802,7 +851,10 @@ func (s *propertyService) materializeInventoryAssignments(assignments map[string
 	return inventory, nil
 }
 
-func statusEntryTimestamp(entry sharedStatusEntry) time.Time {
+// latestStatusFieldTimestamp is used only to protect field updates from an
+// older overlapping OWGW request. It is not connectivity freshness: sanity
+// and IP observations must never extend Online/Offline evidence.
+func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	latest := entry.fetchedAt
 	if entry.connectedAt.After(latest) {
 		latest = entry.connectedAt
@@ -840,11 +892,11 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 			norm := normalizeSerial(serial)
 			entry, exists := shard.entries[norm]
 			negativeFresh := exists && !entry.missingAt.IsZero() && now.Sub(entry.missingAt) < propertyNegativeStatusTTL
-			observedAt := statusEntryTimestamp(entry)
-			if exists && entry.known && now.Sub(observedAt) < propertyMaxStaleAge {
+			connectivityAt := entry.connectedAt
+			if exists && entry.known && !connectivityAt.IsZero() && now.Sub(connectivityAt) < propertyMaxStaleAge {
 				statuses[norm] = entry.status
-				if asOf.IsZero() || observedAt.Before(asOf) {
-					asOf = observedAt
+				if asOf.IsZero() || connectivityAt.Before(asOf) {
+					asOf = connectivityAt
 				}
 				// Kafka events keep individual fields current, but they do not
 				// represent a complete OWGW Device record. Only fetchedAt controls
@@ -873,6 +925,10 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 }
 
 func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
+	// Kafka source timestamps have second-level precision. Use the same precision
+	// for the OWGW ordering baseline so events from the same second follow the
+	// documented last-ingested tie-breaker.
+	fieldBaseline := refreshStarted.Truncate(time.Second)
 	for norm, value := range values {
 		if norm == "" {
 			continue
@@ -887,14 +943,23 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			shard.mu.Unlock()
 			continue
 		}
-		if entry.connectedAt.After(refreshStarted) {
+		if entry.connectedAtTrusted && entry.connectedAt.After(fieldBaseline) {
 			value.Connected = entry.status.Connected
+		} else {
+			entry.connectedAt = fieldBaseline
+			entry.connectedAtTrusted = true
 		}
-		if entry.sanityAt.After(refreshStarted) {
+		if entry.sanityAtTrusted && entry.sanityAt.After(fieldBaseline) {
 			value.Sanity = entry.status.Sanity
+		} else {
+			entry.sanityAt = fieldBaseline
+			entry.sanityAtTrusted = true
 		}
-		if entry.ipAddressAt.After(refreshStarted) {
+		if entry.ipAddressAtTrusted && entry.ipAddressAt.After(fieldBaseline) {
 			value.IPAddress = entry.status.IPAddress
+		} else {
+			entry.ipAddressAt = fieldBaseline
+			entry.ipAddressAtTrusted = true
 		}
 		entry.status = value
 		entry.known = true
@@ -932,7 +997,7 @@ func (s *propertyService) markMissingOWGWStatuses(requested []string, values map
 		// A different OWGW batch or Kafka event may have updated this Device
 		// while the omitting request was in flight. Never let an older omission
 		// replace a newer factual field or reinstate its negative marker.
-		if entry.authoritativeStartedAt.After(refreshStarted) || statusEntryTimestamp(entry).After(refreshStarted) {
+		if entry.authoritativeStartedAt.After(refreshStarted) || latestStatusFieldTimestamp(entry).After(refreshStarted) {
 			shard.mu.Unlock()
 			continue
 		}
