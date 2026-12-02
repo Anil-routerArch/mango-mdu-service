@@ -2178,3 +2178,133 @@ func TestProjectionRefreshTreeDenialInvalidatesGenerationOnce(t *testing.T) {
 		t.Fatalf("expected guard generation 1 for single refresh denial, got %d", gen)
 	}
 }
+
+func TestFutureSkewedKafkaEventDoesNotOverrideLaterOWGWRefresh(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+
+	before := time.Now()
+	futureAt := before.Add(4 * time.Minute).Truncate(time.Second)
+	connected := true
+	sanity := 99.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected, IPAddress: "10.0.0.1",
+		ObservedAt: futureAt, SourceTimestampValid: true,
+	})
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "healthcheck", SerialNumber: "aa", Sanity: &sanity,
+		ObservedAt: futureAt, SourceTimestampValid: true,
+	})
+	after := time.Now()
+
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.connectedAt.After(after) || entry.sanityAt.After(after) || entry.ipAddressAt.After(after) {
+		t.Fatalf("effective field timestamp exceeded local receipt time: %+v", entry)
+	}
+	if !entry.connectedAtTrusted || !entry.sanityAtTrusted || !entry.ipAddressAtTrusted {
+		t.Fatalf("minor clock skew event should retain trusted Kafka provenance: %+v", entry)
+	}
+
+	refreshStarted := after.Add(time.Second)
+	refreshCompleted := refreshStarted.Add(time.Millisecond)
+	owgwSanity := 55.0
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: false, Sanity: &owgwSanity, IPAddress: "10.0.0.2"},
+	}, refreshStarted, refreshCompleted)
+
+	shard.mu.RLock()
+	updated := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if updated.status.Connected {
+		t.Fatalf("future-skewed Kafka event prevented later OWGW refresh from correcting connectivity: %+v", updated)
+	}
+	if updated.status.Sanity == nil || *updated.status.Sanity != owgwSanity || updated.status.IPAddress != "10.0.0.2" {
+		t.Fatalf("future-skewed Kafka event prevented later OWGW refresh from updating fields: %+v", updated)
+	}
+
+	// Because OWGW reset source ordering to fieldBaseline, a normal-clock Kafka
+	// event observed after refreshStarted must still be accepted.
+	postRefreshAt := refreshStarted.Add(2 * time.Second).Truncate(time.Second)
+	reconnected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &reconnected,
+		ObservedAt: postRefreshAt, SourceTimestampValid: true,
+	})
+	shard.mu.RLock()
+	afterNormalEvent := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if !afterNormalEvent.status.Connected {
+		t.Fatalf("post-refresh normal-clock Kafka event was blocked by prior skewed event: %+v", afterNormalEvent)
+	}
+}
+
+func TestFutureSkewedKafkaEventDoesNotExtendFreshnessWindowOrAsOf(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+
+	futureAt := time.Now().Add(4 * time.Minute).Truncate(time.Second)
+	connected := true
+	sanity := 91.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &connected, IPAddress: "10.0.0.1",
+		ObservedAt: futureAt, SourceTimestampValid: true,
+	})
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "healthcheck", SerialNumber: "aa", Sanity: &sanity,
+		ObservedAt: futureAt, SourceTimestampValid: true,
+	})
+
+	now := time.Now()
+	statuses, _, _, _, asOf := impl.readStatusCache([]string{"aa"}, now)
+	if _, ok := statuses["aa"]; !ok {
+		t.Fatal("expected freshly ingested status to be readable")
+	}
+	if asOf.After(now) {
+		t.Fatalf("DataQuality asOf leaked future event timestamp: asOf=%v now=%v", asOf, now)
+	}
+
+	expiredReadAt := now.Add(propertyMaxStaleAge + time.Second)
+	statuses, missing, _, _, _ := impl.readStatusCache([]string{"aa"}, expiredReadAt)
+	if _, ok := statuses["aa"]; ok || len(missing) != 1 || missing[0] != "aa" {
+		t.Fatalf("future-skewed event extended freshness past propertyMaxStaleAge: statuses=%+v missing=%v", statuses, missing)
+	}
+
+	// Later OWGW omission must not be suppressed by the future-skewed event.
+	refreshStarted := now.Add(time.Second)
+	impl.markMissingOWGWStatuses([]string{"aa"}, map[string]models.GatewayDeviceStatus{}, refreshStarted, refreshStarted.Add(time.Millisecond))
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.missingAt.IsZero() {
+		t.Fatalf("future-skewed Kafka event suppressed markMissingOWGWStatuses: %+v", entry)
+	}
+}
+
+func TestFutureSkewedKafkaEventsPreserveSourceOrdering(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+
+	baseFuture := time.Now().Add(4 * time.Minute).Truncate(time.Second)
+	disconnected := false
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &disconnected,
+		ObservedAt: baseFuture.Add(10 * time.Second), SourceTimestampValid: true,
+	})
+	delayedConnected := true
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "connection", SerialNumber: "aa", Connected: &delayedConnected,
+		ObservedAt: baseFuture, SourceTimestampValid: true,
+	})
+
+	shard := impl.statusShard("aa")
+	shard.mu.RLock()
+	entry := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if entry.status.Connected {
+		t.Fatalf("older skewed event overwrote newer skewed event: %+v", entry)
+	}
+}

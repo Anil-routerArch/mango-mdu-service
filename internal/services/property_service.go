@@ -422,10 +422,13 @@ type sharedStatusEntry struct {
 	lastUsed               time.Time
 	authoritativeStartedAt time.Time
 	connectedAt            time.Time
+	connectedSourceAt      time.Time
 	connectedAtTrusted     bool
 	sanityAt               time.Time
+	sanitySourceAt         time.Time
 	sanityAtTrusted        bool
 	ipAddressAt            time.Time
+	ipAddressSourceAt      time.Time
 	ipAddressAtTrusted     bool
 }
 
@@ -501,15 +504,32 @@ func (s *propertyService) trimStatusShardLocked(shard *statusCacheShard, now tim
 	}
 }
 
-func normalizeDeviceEventTime(update DeviceStatusUpdate, ingestedAt time.Time) (time.Time, bool) {
+// normalizeDeviceEventTime returns (effectiveAt, sourceAt, trusted).
+// Minor future clock skew within propertyMaxEventFutureSkew keeps sourceAt for
+// Kafka-vs-Kafka ordering, while effectiveAt is clamped to ingestedAt so future
+// timestamps cannot extend cache freshness or override later OWGW refreshes.
+func normalizeDeviceEventTime(update DeviceStatusUpdate, ingestedAt time.Time) (time.Time, time.Time, bool) {
 	if !update.SourceTimestampValid || update.ObservedAt.IsZero() || update.ObservedAt.Unix() <= 0 || update.ObservedAt.After(ingestedAt.Add(propertyMaxEventFutureSkew)) {
-		return ingestedAt, false
+		return ingestedAt, ingestedAt, false
 	}
-	return update.ObservedAt.UTC(), true
+	sourceAt := update.ObservedAt.UTC()
+	effectiveAt := sourceAt
+	if effectiveAt.After(ingestedAt) {
+		effectiveAt = ingestedAt.Truncate(time.Second)
+	}
+	return effectiveAt, sourceAt, true
 }
 
-func shouldApplyDeviceEvent(currentAt time.Time, currentTrusted bool, incomingAt time.Time, incomingTrusted bool) bool {
-	if currentAt.IsZero() {
+func fieldSourceTime(effectiveAt, sourceAt time.Time) time.Time {
+	if !sourceAt.IsZero() {
+		return sourceAt
+	}
+	return effectiveAt
+}
+
+func shouldApplyDeviceEvent(currentAt, currentSourceAt time.Time, currentTrusted bool, incomingSourceAt time.Time, incomingTrusted bool) bool {
+	current := fieldSourceTime(currentAt, currentSourceAt)
+	if current.IsZero() {
 		return true
 	}
 	if currentTrusted != incomingTrusted {
@@ -517,7 +537,7 @@ func shouldApplyDeviceEvent(currentAt time.Time, currentTrusted bool, incomingAt
 	}
 	// Source timestamps have second-level precision. For equal timestamps the
 	// later-ingested event wins, preserving Kafka order for same-second changes.
-	return !incomingAt.Before(currentAt)
+	return !incomingSourceAt.Before(current)
 }
 
 // UpdateDeviceStatus updates one shared status entry. Authorization is never
@@ -529,7 +549,7 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		return
 	}
 	ingestedAt := time.Now()
-	observedAt, trusted := normalizeDeviceEventTime(update, ingestedAt)
+	effectiveAt, sourceAt, trusted := normalizeDeviceEventTime(update, ingestedAt)
 	shard := s.statusShard(norm)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -538,23 +558,26 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.status.SerialNumber = update.SerialNumber
 	}
 	changed := false
-	if update.Connected != nil && shouldApplyDeviceEvent(entry.connectedAt, entry.connectedAtTrusted, observedAt, trusted) {
+	if update.Connected != nil && shouldApplyDeviceEvent(entry.connectedAt, entry.connectedSourceAt, entry.connectedAtTrusted, sourceAt, trusted) {
 		entry.status.Connected = *update.Connected
-		entry.connectedAt = observedAt
+		entry.connectedAt = effectiveAt
+		entry.connectedSourceAt = sourceAt
 		entry.connectedAtTrusted = trusted
 		entry.known = true
 		entry.missingAt = time.Time{}
 		changed = true
 	}
-	if update.EventType == "healthcheck" && shouldApplyDeviceEvent(entry.sanityAt, entry.sanityAtTrusted, observedAt, trusted) {
+	if update.EventType == "healthcheck" && shouldApplyDeviceEvent(entry.sanityAt, entry.sanitySourceAt, entry.sanityAtTrusted, sourceAt, trusted) {
 		entry.status.Sanity = update.Sanity
-		entry.sanityAt = observedAt
+		entry.sanityAt = effectiveAt
+		entry.sanitySourceAt = sourceAt
 		entry.sanityAtTrusted = trusted
 		changed = true
 	}
-	if update.IPAddress != "" && shouldApplyDeviceEvent(entry.ipAddressAt, entry.ipAddressAtTrusted, observedAt, trusted) {
+	if update.IPAddress != "" && shouldApplyDeviceEvent(entry.ipAddressAt, entry.ipAddressSourceAt, entry.ipAddressAtTrusted, sourceAt, trusted) {
 		entry.status.IPAddress = update.IPAddress
-		entry.ipAddressAt = observedAt
+		entry.ipAddressAt = effectiveAt
+		entry.ipAddressSourceAt = sourceAt
 		entry.ipAddressAtTrusted = trusted
 		changed = true
 	}
@@ -993,6 +1016,16 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 	return statuses, missing, stale, negativeCached, asOf
 }
 
+func mergeOWGWField(currentAt, currentSourceAt *time.Time, currentTrusted *bool, fieldBaseline time.Time) bool {
+	if *currentTrusted && currentAt.After(fieldBaseline) {
+		return false
+	}
+	*currentAt = fieldBaseline
+	*currentSourceAt = fieldBaseline
+	*currentTrusted = true
+	return true
+}
+
 func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
 	// Kafka source timestamps have second-level precision. Use the same precision
 	// for the OWGW ordering baseline so events from the same second follow the
@@ -1012,23 +1045,14 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			shard.mu.Unlock()
 			continue
 		}
-		if entry.connectedAtTrusted && entry.connectedAt.After(fieldBaseline) {
+		if !mergeOWGWField(&entry.connectedAt, &entry.connectedSourceAt, &entry.connectedAtTrusted, fieldBaseline) {
 			value.Connected = entry.status.Connected
-		} else {
-			entry.connectedAt = fieldBaseline
-			entry.connectedAtTrusted = true
 		}
-		if entry.sanityAtTrusted && entry.sanityAt.After(fieldBaseline) {
+		if !mergeOWGWField(&entry.sanityAt, &entry.sanitySourceAt, &entry.sanityAtTrusted, fieldBaseline) {
 			value.Sanity = entry.status.Sanity
-		} else {
-			entry.sanityAt = fieldBaseline
-			entry.sanityAtTrusted = true
 		}
-		if entry.ipAddressAtTrusted && entry.ipAddressAt.After(fieldBaseline) {
+		if !mergeOWGWField(&entry.ipAddressAt, &entry.ipAddressSourceAt, &entry.ipAddressAtTrusted, fieldBaseline) {
 			value.IPAddress = entry.status.IPAddress
-		} else {
-			entry.ipAddressAt = fieldBaseline
-			entry.ipAddressAtTrusted = true
 		}
 		entry.status = value
 		entry.known = true
