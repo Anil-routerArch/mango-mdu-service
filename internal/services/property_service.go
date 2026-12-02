@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -175,6 +177,9 @@ type propertyService struct {
 
 	projectionMu sync.RWMutex
 	projections  map[string]*authorizationProjection
+	// projectionGuards prevent a refresh that began before an explicit denial
+	// or invalidation from restoring the removed authorization projection.
+	projectionGuards map[string]*projectionGuard
 
 	inventoryMu sync.RWMutex
 	inventory   map[string]sharedInventoryEntry
@@ -204,13 +209,14 @@ func NewPropertyServiceWithConfig(provClient propertyProvisioningClient, gwClien
 		panic(fmt.Sprintf("Property status cache shard count must be between 1 and %d, got %d", propertyMaxStatusShards, statusShardCount))
 	}
 	s := &propertyService{
-		provClient:   provClient,
-		gwClient:     gwClient,
-		logger:       l,
-		projections:  make(map[string]*authorizationProjection),
-		inventory:    make(map[string]sharedInventoryEntry),
-		statusShards: make([]statusCacheShard, statusShardCount),
-		owgwLimiter:  make(chan struct{}, propertyOWGWConcurrency),
+		provClient:       provClient,
+		gwClient:         gwClient,
+		logger:           l,
+		projections:      make(map[string]*authorizationProjection),
+		projectionGuards: make(map[string]*projectionGuard),
+		inventory:        make(map[string]sharedInventoryEntry),
+		statusShards:     make([]statusCacheShard, statusShardCount),
+		owgwLimiter:      make(chan struct{}, propertyOWGWConcurrency),
 	}
 	for i := range s.statusShards {
 		s.statusShards[i].entries = make(map[string]sharedStatusEntry)
@@ -381,6 +387,11 @@ type authorizationProjection struct {
 	serials     []string
 	fetchedAt   time.Time
 	lastUsed    time.Time
+}
+
+type projectionGuard struct {
+	generation uint64
+	lastUsed   time.Time
 }
 
 type sharedInventoryEntry struct {
@@ -712,13 +723,31 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	return &authorizationProjection{nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
 
-func (s *propertyService) storeProjection(key string, projection *authorizationProjection) {
-	if key == "" || projection == nil {
-		return
+func (s *propertyService) beginProjectionRefresh(key string) (*projectionGuard, uint64) {
+	now := time.Now()
+	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
+	guard := s.projectionGuards[key]
+	if guard == nil {
+		guard = &projectionGuard{}
+		s.projectionGuards[key] = guard
+	}
+	guard.lastUsed = now
+	return guard, guard.generation
+}
+
+func (s *propertyService) storeProjection(key string, projection *authorizationProjection, expectedGuard *projectionGuard, expectedGeneration uint64) bool {
+	if key == "" || projection == nil || expectedGuard == nil {
+		return false
 	}
 	now := time.Now()
 	s.projectionMu.Lock()
 	defer s.projectionMu.Unlock()
+	guard := s.projectionGuards[key]
+	if guard != expectedGuard || guard.generation != expectedGeneration {
+		return false
+	}
+	guard.lastUsed = now
 	s.projections[key] = projection
 	for cacheKey, cached := range s.projections {
 		if now.Sub(cached.lastUsed) > propertyCacheIdleAge {
@@ -746,14 +775,26 @@ func (s *propertyService) storeProjection(key string, projection *authorizationP
 		projectionItems -= len(s.projections[oldestKey].assignments)
 		delete(s.projections, oldestKey)
 	}
+	for guardKey, candidate := range s.projectionGuards {
+		if _, cached := s.projections[guardKey]; !cached && now.Sub(candidate.lastUsed) > propertyCacheIdleAge {
+			delete(s.projectionGuards, guardKey)
+		}
+	}
+	return true
 }
 
 func (s *propertyService) refreshProjection(ctx context.Context, key, token, reqID, corrID string) (*authorizationProjection, error) {
+	guard, generation := s.beginProjectionRefresh(key)
 	projection, err := s.fetchAuthorizationProjection(ctx, token, reqID, corrID)
 	if err != nil {
+		if isExplicitAuthorizationDenial(err) {
+			s.invalidateProjectionKey(key)
+		}
 		return nil, err
 	}
-	s.storeProjection(key, projection)
+	if !s.storeProjection(key, projection, guard, generation) {
+		return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "authorization changed while refreshing the Property projection")
+	}
 	return projection, nil
 }
 
@@ -868,6 +909,23 @@ func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	return latest
 }
 
+func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.GatewayDeviceStatus {
+	status := entry.status
+	if entry.sanityAt.IsZero() || now.Sub(entry.sanityAt) >= propertyMaxStaleAge {
+		status.Sanity = nil
+	}
+	if entry.ipAddressAt.IsZero() || now.Sub(entry.ipAddressAt) >= propertyMaxStaleAge {
+		status.IPAddress = ""
+	}
+	// Firmware and last-contact are not maintained by the current Kafka patch
+	// stream. Do not expose them after the complete OWGW record has expired.
+	if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyMaxStaleAge {
+		status.Firmware = ""
+		status.LastContact = nil
+	}
+	return status
+}
+
 func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[string]models.GatewayDeviceStatus, []string, bool, bool, time.Time) {
 	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
 	missing := make([]string, 0)
@@ -894,7 +952,7 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 			negativeFresh := exists && !entry.missingAt.IsZero() && now.Sub(entry.missingAt) < propertyNegativeStatusTTL
 			connectivityAt := entry.connectedAt
 			if exists && entry.known && !connectivityAt.IsZero() && now.Sub(connectivityAt) < propertyMaxStaleAge {
-				statuses[norm] = entry.status
+				statuses[norm] = propertyStatusForRead(entry, now)
 				if asOf.IsZero() || connectivityAt.Before(asOf) {
 					asOf = connectivityAt
 				}
@@ -1141,14 +1199,29 @@ enqueueRefreshJobs:
 	return statuses, errs, staleAfter, asOf
 }
 
-func (s *propertyService) invalidateProjection(token string) {
-	key := principalCacheKey(token)
+func isExplicitAuthorizationDenial(err error) bool {
+	var apiErr models.ApiError
+	return errors.As(err, &apiErr) && (apiErr.ErrorCode == http.StatusUnauthorized || apiErr.ErrorCode == http.StatusForbidden)
+}
+
+func (s *propertyService) invalidateProjectionKey(key string) {
 	if key == "" {
 		return
 	}
 	s.projectionMu.Lock()
 	delete(s.projections, key)
+	guard := s.projectionGuards[key]
+	if guard == nil {
+		guard = &projectionGuard{}
+		s.projectionGuards[key] = guard
+	}
+	guard.generation++
+	guard.lastUsed = time.Now()
 	s.projectionMu.Unlock()
+}
+
+func (s *propertyService) invalidateProjection(token string) {
+	s.invalidateProjectionKey(principalCacheKey(token))
 }
 
 func (s *propertyService) getOperationalSnapshot(ctx context.Context, token, reqID, corrID string) (*operationalSnapshot, string, error) {

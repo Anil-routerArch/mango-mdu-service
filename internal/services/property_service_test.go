@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -1263,6 +1264,66 @@ func TestSanityAndIPDoNotExtendConnectivityFreshness(t *testing.T) {
 	}
 }
 
+func TestReadStatusCacheExpiresOperationalFieldsIndependently(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	now := time.Now()
+	sanity := 72.0
+	shard := impl.statusShard("aa")
+	shard.mu.Lock()
+	shard.entries["aa"] = sharedStatusEntry{
+		status: models.GatewayDeviceStatus{
+			SerialNumber: "aa", Connected: true, Sanity: &sanity,
+			IPAddress: "192.0.2.10", Firmware: "old-firmware", LastContact: "old-contact",
+		},
+		known:       true,
+		connectedAt: now.Add(-time.Second),
+		sanityAt:    now.Add(-propertyMaxStaleAge - time.Second),
+		ipAddressAt: now.Add(-propertyMaxStaleAge - time.Second),
+		fetchedAt:   now.Add(-propertyMaxStaleAge - time.Second),
+		lastUsed:    now,
+	}
+	shard.mu.Unlock()
+
+	statuses, missing, stale, _, _ := impl.readStatusCache([]string{"aa"}, now)
+	status := statuses["aa"]
+	if !status.Connected {
+		t.Fatalf("fresh connectivity evidence was discarded: %+v", status)
+	}
+	if status.Sanity != nil || status.IPAddress != "" || status.Firmware != "" || status.LastContact != nil {
+		t.Fatalf("expired operational fields remained visible: %+v", status)
+	}
+	if len(missing) != 1 || !stale {
+		t.Fatalf("expired authoritative status was not scheduled for reconciliation: missing=%v stale=%t", missing, stale)
+	}
+
+	// Sanitization is response-only: the shared cache retains its values so a
+	// concurrent newer field update can still be merged without destructive reads.
+	shard.mu.RLock()
+	cached := shard.entries["aa"]
+	shard.mu.RUnlock()
+	if cached.status.Sanity == nil || cached.status.IPAddress == "" || cached.status.Firmware == "" || cached.status.LastContact == nil {
+		t.Fatalf("read-time sanitization mutated the shared cache: %+v", cached.status)
+	}
+
+	// Kafka-maintained sanity and IP remain visible when independently fresh,
+	// while OWGW-only firmware and last-contact stay expired.
+	shard.mu.Lock()
+	cached = shard.entries["aa"]
+	cached.sanityAt = now.Add(-time.Second)
+	cached.ipAddressAt = now.Add(-time.Second)
+	shard.entries["aa"] = cached
+	shard.mu.Unlock()
+	statuses, _, _, _, _ = impl.readStatusCache([]string{"aa"}, now)
+	status = statuses["aa"]
+	if status.Sanity == nil || *status.Sanity != sanity || status.IPAddress != "192.0.2.10" {
+		t.Fatalf("fresh independently maintained fields were removed: %+v", status)
+	}
+	if status.Firmware != "" || status.LastContact != nil {
+		t.Fatalf("expired OWGW-only fields remained visible: %+v", status)
+	}
+}
+
 func TestKafkaConnectionRecoversAuthorizedUnknownDevice(t *testing.T) {
 	prov := &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
@@ -1842,5 +1903,121 @@ func TestStaleAuthorizationProjectionIsServedWhileRefreshRuns(t *testing.T) {
 	}
 	if result.DataQuality.State != "stale" {
 		t.Fatalf("expected stale authorization projection while refresh runs: %+v", result.DataQuality)
+	}
+}
+
+func TestExplicitOWPROVDenialInvalidatesStaleAuthorizationProjection(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+	if _, err := service.GetMap(ctx, "token", "req-1", "corr-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	impl := service.(*propertyService)
+	cacheKey := principalCacheKey("token")
+	impl.projectionMu.Lock()
+	impl.projections[cacheKey].fetchedAt = time.Now().Add(-propertyCacheTTL - time.Second)
+	impl.projectionMu.Unlock()
+	prov.inventoryErr = map[string]error{"denied": models.NewApiError(http.StatusForbidden, "Forbidden", "inventory access revoked")}
+
+	// The request that triggers background revalidation may use the projection
+	// that was stale before OWPROV's denial became known.
+	result, err := service.GetMap(ctx, "token", "req-2", "corr-2")
+	if err != nil || result.DataQuality.State != "stale" {
+		t.Fatalf("expected one stale response while denial is discovered: result=%+v err=%v", result, err)
+	}
+	// Join the background singleflight refresh when it is still running.
+	_, _, _ = impl.projectionSF.Do(cacheKey, func() (any, error) { return nil, nil })
+	impl.projectionMu.RLock()
+	_, cached := impl.projections[cacheKey]
+	impl.projectionMu.RUnlock()
+	if cached {
+		t.Fatal("explicit OWPROV denial did not invalidate cached authorization")
+	}
+
+	result, err = service.GetMap(ctx, "token", "req-3", "corr-3")
+	var apiErr models.ApiError
+	if result != nil || !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusForbidden {
+		t.Fatalf("request after explicit denial did not fail closed: result=%+v err=%v", result, err)
+	}
+}
+
+func TestOperationalFailureDoesNotInvalidateStaleAuthorizationProjection(t *testing.T) {
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{SerialNumber: "aa"}}},
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+	ctx := context.Background()
+	if _, err := service.GetMap(ctx, "token", "req-1", "corr-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	impl := service.(*propertyService)
+	cacheKey := principalCacheKey("token")
+	impl.projectionMu.Lock()
+	impl.projections[cacheKey].fetchedAt = time.Now().Add(-propertyCacheTTL - time.Second)
+	impl.projectionMu.Unlock()
+	prov.inventoryErr = map[string]error{"unavailable": models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "OWPROV unavailable")}
+
+	result, err := service.GetMap(ctx, "token", "req-2", "corr-2")
+	if err != nil || result.DataQuality.State != "stale" {
+		t.Fatalf("operational failure should preserve usable stale projection: result=%+v err=%v", result, err)
+	}
+	_, _, _ = impl.projectionSF.Do(cacheKey, func() (any, error) { return nil, nil })
+	prov.mu.Lock()
+	calls := prov.inventoryCalls
+	prov.mu.Unlock()
+	if calls < 2 {
+		t.Fatal("background refresh did not run")
+	}
+	impl.projectionMu.RLock()
+	_, cached := impl.projections[cacheKey]
+	impl.projectionMu.RUnlock()
+	if !cached {
+		t.Fatal("non-authorization OWPROV failure invalidated stale projection")
+	}
+}
+
+func TestExplicitAuthorizationDenialClassification(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want bool
+	}{
+		{code: http.StatusUnauthorized, want: true},
+		{code: http.StatusForbidden, want: true},
+		{code: http.StatusInternalServerError, want: false},
+		{code: http.StatusServiceUnavailable, want: false},
+	} {
+		if got := isExplicitAuthorizationDenial(models.NewApiError(tc.code, http.StatusText(tc.code))); got != tc.want {
+			t.Fatalf("classification for status %d: got %t want %t", tc.code, got, tc.want)
+		}
+	}
+}
+
+func TestProjectionGenerationPreventsPreDenialRefreshFromRestoringAccess(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	key := principalCacheKey("token")
+	guard, generation := impl.beginProjectionRefresh(key)
+	projection := &authorizationProjection{fetchedAt: time.Now(), lastUsed: time.Now()}
+
+	impl.invalidateProjectionKey(key)
+	stored := make(chan bool, 1)
+	go func() {
+		stored <- impl.storeProjection(key, projection, guard, generation)
+	}()
+	if <-stored {
+		t.Fatal("refresh started before denial restored invalidated authorization")
+	}
+	impl.projectionMu.RLock()
+	_, cached := impl.projections[key]
+	impl.projectionMu.RUnlock()
+	if cached {
+		t.Fatal("invalidated authorization projection was restored")
 	}
 }
