@@ -1,124 +1,2492 @@
-openapi: 3.0.0
+openapi: 3.0.3
 info:
-  title: "mango-mdu-service API"
-  version: "1.0.0"
+  title: mango-mdu-service API
+  version: 1.0.0
   description: |
-    REST API definition for mango-mdu-service microservice.
-    
+    Standalone OpenAPI specification for the `mango-mdu-service` microservice.
+
     ### Dual-Port HTTP Architecture
     The microservice operates two isolated HTTP interfaces:
-    1. **Public Port (default: 16010)**: Exposes the public API interface.
-       * Authentication: Enabled by default, uses public/private token validation via OpenWiFi Security service.
-    2. **Private Port (default: 17010)**: Exposes internal administration, metrics, and diagnostics.
-       * Authentication: Requires both `X-INTERNAL-NAME` and `X-API-KEY` headers.
-    
+    1. **Public Port (default: 16010)**: Exposes all public REST and WebSocket APIs.
+       * Authentication: Configuration-gated via `AUTH_ENABLED` (default enabled). Public middleware validates either a Bearer JWT (`Authorization: Bearer <token>`) or `X-API-KEY` via OWSEC; business endpoints that propagate caller identity to OWPROV/OWSEC or explicitly inspect `Authorization` (Policy, Property/Venue, Device, and Command Authorization APIs) require a Bearer JWT.
+       * Allowed CORS headers: `Origin`, `Content-Type`, `Accept`, `Authorization`, `X-API-KEY`, `X-INTERNAL-NAME`, `X-Request-Id`, `X-Correlation-Id`.
+    2. **Private Port (default: 17010)**: Exposes internal administration, metrics, and diagnostics (`/api/v1/system`).
+       * Authentication: Always enforced, requiring both `X-INTERNAL-NAME` and `X-API-KEY` headers.
+
     Both ports serve the unauthenticated health endpoint `/livez`.
+
+    ### Real-Time WebSocket Events
+    The public port also exposes WebSocket endpoints (`/api/v1/ws` and `/ws`) that upgrade without upfront HTTP `Authorization` headers and require first-frame in-band authentication (`token:<token>`) within 10 seconds.
 servers:
-  - url: "https://{host}:{publicPort}"
-    description: "Public HTTP API Interface"
+  - url: https://{host}:{publicPort}
+    description: Public HTTP API Interface
     variables:
       host:
-        default: "localhost"
-        description: "Hostname/IP of the public service"
+        default: localhost
+        description: Hostname/IP of the public service
       publicPort:
-        default: "16010"
-        description: "Public API interface port"
-  - url: "https://{host}:{privatePort}"
-    description: "Private/Internal HTTP API Interface"
-    variables:
-      host:
-        default: "localhost"
-        description: "Hostname/IP of the private service"
-      privatePort:
-        default: "17010"
-        description: "Private management/diagnostics port"
+        default: '16010'
+        description: Public API interface port
+tags:
+  - name: System
+    description: Operational diagnostics and liveness checks
+  - name: Policies
+    description: Policy overview and user assignment orchestration
+  - name: Properties
+    description: Authorized Property and Venue hierarchy, operational summaries, and scoped Devices
+  - name: Devices
+    description: Tenant-scoped Device fleet, telemetry, commands, configuration, and blacklist management
+  - name: Authorization
+    description: Pre-flight Device command RBAC authorization checks
+  - name: Events
+    description: Real-time Device event WebSocket streaming
 security:
   - PublicTokenAuth: []
-  - PrivateInternalNameAuth: []
-    PrivateApiKeyAuth: []
 paths:
   /livez:
+    servers:
+      - url: https://{host}:{publicPort}
+        description: Public HTTP API Interface
+        variables:
+          host:
+            default: localhost
+            description: Hostname/IP of the public service
+          publicPort:
+            default: '16010'
+            description: Public API interface port
+      - url: https://{host}:{privatePort}
+        description: Private/Internal HTTP API Interface
+        variables:
+          host:
+            default: localhost
+            description: Hostname/IP of the private service
+          privatePort:
+            default: '17010'
+            description: Private management/diagnostics port
     get:
-      summary: "Liveness probe"
-      description: "Checks if the service is running and healthy. This route is unauthenticated and accessible on both the public and private ports."
+      tags:
+        - System
+      summary: Liveness probe
+      description: Checks if the service is running and healthy. This route is unauthenticated and accessible on both the public and private ports.
+      operationId: getLiveness
       security: []
       responses:
-        "200":
-          description: "Service is healthy and running"
-        "500":
-          description: "Service is unhealthy"
-
+        '200':
+          description: Service is healthy and running
+        '500':
+          description: Service is unhealthy
   /api/v1/system:
+    servers:
+      - url: https://{host}:{publicPort}
+        description: Public HTTP API Interface
+        variables:
+          host:
+            default: localhost
+            description: Hostname/IP of the public service
+          publicPort:
+            default: '16010'
+            description: Public API interface port
+      - url: https://{host}:{privatePort}
+        description: Private/Internal HTTP API Interface
+        variables:
+          host:
+            default: localhost
+            description: Hostname/IP of the private service
+          privatePort:
+            default: '17010'
+            description: Private management/diagnostics port
     get:
-      summary: "Retrieve system diagnostics and metrics"
-      description: "Returns system status info or resource usage based on the requested command."
+      tags:
+        - System
+      summary: Retrieve system diagnostics and metrics
+      description: Returns system status info or resource usage based on the requested command. Accessible on both public and private ports.
+      operationId: getSystemInfo
       security:
         - PublicTokenAuth: []
+        - PublicApiKeyAuth: []
         - PrivateInternalNameAuth: []
           PrivateApiKeyAuth: []
       parameters:
-        - name: "command"
-          in: "query"
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+        - name: command
+          in: query
           required: true
+          description: System diagnostics query command
           schema:
-            type: "string"
-            enum: ["info", "resources"]
+            type: string
+            enum:
+              - info
+              - resources
       responses:
-        "200":
-          description: "Successful query execution"
-        "400":
-          description: "Invalid command query"
+        '200':
+          description: Successful query execution
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SystemInfoResponse'
+                  - $ref: '#/components/schemas/SystemResourcesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedBareError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
     post:
-      summary: "Modify log levels or query diagnostics schema"
-      description: "Dynamically mutate runtime subsystem log levels or fetch subsystem metadata."
+      tags:
+        - System
+      summary: Modify log levels or query diagnostics schema
+      description: Dynamically mutate runtime subsystem log levels or fetch subsystem metadata. Accessible on both public and private ports.
+      operationId: executeSystemCommand
       security:
         - PublicTokenAuth: []
+        - PublicApiKeyAuth: []
         - PrivateInternalNameAuth: []
           PrivateApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: "object"
-              required:
-                - "command"
-              properties:
-                command:
-                  type: "string"
-                  enum: ["setloglevel", "getloglevels", "getloglevelnames", "getsubsystemnames"]
-                subsystems:
-                  type: "array"
-                  items:
-                    type: "object"
-                    required:
-                      - "tag"
-                      - "value"
-                    properties:
-                      tag:
-                        type: "string"
-                      value:
-                        type: "string"
+              oneOf:
+                - $ref: '#/components/schemas/SystemSetLogLevelRequest'
+                - $ref: '#/components/schemas/SystemQueryRequest'
       responses:
-        "200":
-          description: "Successful action execution"
-        "400":
-          description: "Invalid command or malformed body"
+        '200':
+          description: Successful action execution
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SystemCommandSuccessResponse'
+                  - $ref: '#/components/schemas/SystemLogLevelsResponse'
+                  - $ref: '#/components/schemas/SystemStringListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedBareError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+    options:
+      tags:
+        - System
+      summary: Get supported system HTTP methods
+      description: Returns the HTTP methods supported by `/api/v1/system` (`GET,POST,OPTIONS`). Registered by the shared system-routes handler behind public/private auth; on the public port, CORS preflight middleware handles `OPTIONS` requests with `Access-Control-Request-*` headers.
+      operationId: getSystemOptions
+      security:
+        - PublicTokenAuth: []
+        - PublicApiKeyAuth: []
+        - PrivateInternalNameAuth: []
+          PrivateApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '204':
+          description: Supported methods
+          headers:
+            Allow:
+              description: Comma-separated list of allowed HTTP methods
+              schema:
+                type: string
+                example: GET,POST,OPTIONS
+        '401':
+          $ref: '#/components/responses/UnauthorizedBareError'
+  /api/v1/policy/{id}/overview:
+    get:
+      tags:
+        - Policies
+      summary: Get Policy Overview
+      description: |
+        Retrieves live usage summary, metadata, and assigned users for a specific policy.
+        Orchestrates data across OWPROV (management policies, management roles, hierarchy) and OWSEC (users).
+      operationId: getPolicyOverview
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Unique identifier (UUID) of the target management policy
+          schema:
+            type: string
+            format: uuid
+            example: 523e4567-e89b-12d3-a456-426614174000
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Policy overview details and usage metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyOverviewResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/properties/tree:
+    get:
+      tags:
+        - Properties
+      summary: Get the authorized Property hierarchy
+      description: Returns the caller's authorized Property and Venue structure without embedded Device identifiers.
+      operationId: getPropertyTree
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Authorized structural hierarchy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PropertyTreeResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/properties/map:
+    get:
+      tags:
+        - Properties
+      summary: Get the authorized Property map
+      description: Returns the authorized hierarchy with directly assigned Devices and their current availability and sanity observations. Uses a 60-second cache freshness window with a 120-second stale fallback.
+      operationId: getPropertyMap
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Authorized hierarchy map with Device observations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PropertyMapResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/properties/portfolio:
+    get:
+      tags:
+        - Properties
+      summary: Get the authorized Property portfolio
+      description: Returns hierarchy-wide scope counts, recursive Device summaries, and current operational data quality. Uses a 60-second cache freshness window with a 120-second stale fallback.
+      operationId: getPropertyPortfolio
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Authorized portfolio summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PropertyPortfolioResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/properties/{id}/overview:
+    get:
+      tags:
+        - Properties
+      summary: Get a Property overview
+      description: Returns recursive Device availability and direct child-scope summaries for an authorized Property. Uses a 60-second cache freshness window with a 120-second stale fallback.
+      operationId: getPropertyOverview
+      parameters:
+        - $ref: '#/components/parameters/ScopeIdPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Property overview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopeOverviewResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/properties/{id}/devices:
+    get:
+      tags:
+        - Properties
+      summary: List Devices in a Property scope
+      description: Filters the complete recursive Property scope before applying server-side pagination. Uses a 60-second cache freshness window with a 120-second stale fallback; `summary` always reflects the complete selected scope while `totalCount` reflects filtered matches.
+      operationId: listPropertyDevices
+      parameters:
+        - $ref: '#/components/parameters/ScopeIdPath'
+        - $ref: '#/components/parameters/PageIndexQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - $ref: '#/components/parameters/DeviceSearchQuery'
+        - $ref: '#/components/parameters/VenueFilterQuery'
+        - $ref: '#/components/parameters/AvailabilityFilterQuery'
+        - $ref: '#/components/parameters/DeviceTypeFilterQuery'
+        - $ref: '#/components/parameters/AttentionFilterQuery'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Filtered and paginated Devices in the recursive Property scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedDevicesResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/venues/{id}/overview:
+    get:
+      tags:
+        - Properties
+      summary: Get a Venue overview
+      description: Returns recursive Device availability and direct child-scope summaries for an authorized Venue. Uses a 60-second cache freshness window with a 120-second stale fallback.
+      operationId: getVenueOverview
+      parameters:
+        - $ref: '#/components/parameters/ScopeIdPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Venue overview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopeOverviewResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/venues/{id}/devices:
+    get:
+      tags:
+        - Properties
+      summary: List Devices in a Venue scope
+      description: Filters the complete recursive Venue scope before applying server-side pagination. Uses a 60-second cache freshness window with a 120-second stale fallback; `summary` always reflects the complete selected scope while `totalCount` reflects filtered matches.
+      operationId: listVenueDevices
+      parameters:
+        - $ref: '#/components/parameters/ScopeIdPath'
+        - $ref: '#/components/parameters/PageIndexQuery'
+        - $ref: '#/components/parameters/PageSizeQuery'
+        - $ref: '#/components/parameters/DeviceSearchQuery'
+        - $ref: '#/components/parameters/VenueFilterQuery'
+        - $ref: '#/components/parameters/AvailabilityFilterQuery'
+        - $ref: '#/components/parameters/DeviceTypeFilterQuery'
+        - $ref: '#/components/parameters/AttentionFilterQuery'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Filtered and paginated Devices in the recursive Venue scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScopedDevicesResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/authorization/deviceCommand:
+    post:
+      tags:
+        - Authorization
+      summary: Authorize a Device command via OWPROV
+      description: Verifies whether the authenticated caller is permitted by OWPROV RBAC policies to execute the given action against the target Device serial number.
+      operationId: authorizeDeviceCommand
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceCommandAuthRequest'
+      responses:
+        '200':
+          description: Authorization decision returned by OWPROV
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceCommandAuthResult'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices:
+    get:
+      tags:
+        - Devices
+      summary: List authorized fleet Devices
+      description: Retrieves paginated, tenant-scoped Device inventory from OWPROV enriched with live telemetry and status from OWGW.
+      operationId: listDevices
+      parameters:
+        - name: pageIndex
+          in: query
+          description: Zero-based page index (alias `page` is also accepted)
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: pageSize
+          in: query
+          description: Number of Devices per page (1-500; alias `limit` is also accepted)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 10
+        - name: unassignedOnly
+          in: query
+          description: When true (or `1`), restrict to unassigned inventory Devices (alias `unassigned` is also accepted)
+          schema:
+            type: boolean
+            default: false
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Paginated list of enriched fleet Devices
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedDevicesResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/blacklist:
+    get:
+      tags:
+        - Devices
+      summary: List blacklisted Devices in caller scope
+      description: Fetches blacklisted Devices from OWGW filtered to serial numbers accessible in the caller's OWPROV inventory.
+      operationId: listBlacklistedDevices
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Scoped list of blacklisted Devices
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlacklistListResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+    post:
+      tags:
+        - Devices
+      summary: Add a Device to the blacklist
+      description: Verifies Device inventory access in OWPROV and adds the Device to the OWGW blacklist.
+      operationId: addBlacklistedDevice
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddBlacklistRequest'
+      responses:
+        '200':
+          description: Device added to blacklist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlacklistDevice'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/blacklist/{serial}:
+    delete:
+      tags:
+        - Devices
+      summary: Remove a Device from the blacklist
+      description: Verifies Device inventory access in OWPROV and removes the Device from the OWGW blacklist.
+      operationId: deleteBlacklistedDeviceByPath
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device removed from blacklist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/blacklist:
+    post:
+      tags:
+        - Devices
+      summary: Add a specific Device to the blacklist
+      description: Verifies Device inventory access in OWPROV and adds the path-specified Device to the OWGW blacklist.
+      operationId: addDeviceToBlacklist
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddDeviceBlacklistRequest'
+      responses:
+        '200':
+          description: Device added to blacklist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BlacklistDevice'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+    delete:
+      tags:
+        - Devices
+      summary: Remove a specific Device from the blacklist
+      description: Verifies Device inventory access in OWPROV and removes the path-specified Device from the OWGW blacklist.
+      operationId: removeDeviceFromBlacklist
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device removed from blacklist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}:
+    get:
+      tags:
+        - Devices
+      summary: Get Device metadata
+      description: Verifies Device access in OWPROV and proxies Device details from OWGW.
+      operationId: getDevice
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: OWGW Device details payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+    put:
+      tags:
+        - Devices
+      summary: Append operational notes to a Device
+      description: Notes-only Device update. Verifies Device inventory access in OWPROV and forwards normalized notes to OWGW.
+      operationId: updateDeviceNotes
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceNotesUpdateRequest'
+      responses:
+        '200':
+          description: Updated OWGW Device payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+    delete:
+      tags:
+        - Devices
+      summary: Delete a Device
+      description: Authoritatively deletes the Device from OWPROV inventory first, then performs cleanup in OWGW (ignoring OWGW 404).
+      operationId: deleteDevice
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device deleted successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/status:
+    get:
+      tags:
+        - Devices
+      summary: Get live Device status
+      description: Verifies Device access in OWPROV and proxies live Device status from OWGW.
+      operationId: getDeviceStatus
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Live Device status from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayDeviceStatus'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/capabilities:
+    get:
+      tags:
+        - Devices
+      summary: Get Device capabilities
+      description: Verifies Device access in OWPROV and proxies hardware/firmware capabilities from OWGW.
+      operationId: getDeviceCapabilities
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device capabilities payload from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/commands:
+    get:
+      tags:
+        - Devices
+      summary: Get Device command history
+      description: Verifies Device access in OWPROV and proxies command history from OWGW, forwarding query parameters.
+      operationId: getDeviceCommands
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/OwgwLimitQuery'
+        - $ref: '#/components/parameters/OwgwOffsetQuery'
+        - $ref: '#/components/parameters/OwgwNewestQuery'
+        - $ref: '#/components/parameters/OwgwStartDateQuery'
+        - $ref: '#/components/parameters/OwgwEndDateQuery'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Command history payload from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/healthchecks:
+    get:
+      tags:
+        - Devices
+      summary: Get Device healthcheck history
+      description: Verifies Device access in OWPROV and proxies healthcheck history from OWGW, forwarding query parameters.
+      operationId: getDeviceHealthChecks
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/OwgwLimitQuery'
+        - $ref: '#/components/parameters/OwgwOffsetQuery'
+        - $ref: '#/components/parameters/OwgwNewestQuery'
+        - $ref: '#/components/parameters/OwgwStartDateQuery'
+        - $ref: '#/components/parameters/OwgwEndDateQuery'
+        - $ref: '#/components/parameters/OwgwLastOnlyQuery'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Healthcheck history payload from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/logs:
+    get:
+      tags:
+        - Devices
+      summary: Get Device logs
+      description: Verifies Device access in OWPROV and proxies Device logs from OWGW, forwarding query parameters.
+      operationId: getDeviceLogs
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/OwgwLimitQuery'
+        - $ref: '#/components/parameters/OwgwOffsetQuery'
+        - $ref: '#/components/parameters/OwgwNewestQuery'
+        - $ref: '#/components/parameters/OwgwStartDateQuery'
+        - $ref: '#/components/parameters/OwgwEndDateQuery'
+        - name: logType
+          in: query
+          required: false
+          description: Optional OWGW log type filter (e.g. `crash`)
+          schema:
+            type: string
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device logs payload from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/statistics:
+    get:
+      tags:
+        - Devices
+      summary: Get Device statistics
+      description: Verifies Device access in OWPROV and proxies telemetry statistics from OWGW, forwarding query parameters.
+      operationId: getDeviceStatistics
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/OwgwLimitQuery'
+        - $ref: '#/components/parameters/OwgwOffsetQuery'
+        - $ref: '#/components/parameters/OwgwNewestQuery'
+        - $ref: '#/components/parameters/OwgwStartDateQuery'
+        - $ref: '#/components/parameters/OwgwEndDateQuery'
+        - $ref: '#/components/parameters/OwgwLastOnlyQuery'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Device statistics payload from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/rtty:
+    get:
+      tags:
+        - Devices
+      summary: Initiate or fetch Device RTTY session
+      description: Verifies `rtty` command RBAC authorization in OWPROV and retrieves RTTY connection details from OWGW.
+      operationId: getDeviceRtty
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: RTTY connection details from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/configuration/apply-provisioned:
+    post:
+      tags:
+        - Devices
+      summary: Apply provisioned Device configuration
+      description: Delegates configuration compilation and delivery to OWPROV for the target Device.
+      operationId: applyProvisionedDeviceConfiguration
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Provisioned configuration application result from OWPROV
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/configuration/push-direct:
+    post:
+      tags:
+        - Devices
+      summary: Push a direct uCentral configuration to a Device
+      description: Verifies `CONFIGURE` command authorization in OWPROV, constructs the OWGW command envelope with a generated command UUID, and pushes the configuration to OWGW.
+      operationId: pushDirectDeviceConfiguration
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DirectDeviceConfigurationRequest'
+      responses:
+        '200':
+          description: Direct configuration command result from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/devices/{serial}/{command}:
+    post:
+      tags:
+        - Devices
+      summary: Execute a Device command
+      description: |
+        Performs pre-flight RBAC authorization against OWPROV (`deviceCommand`) and forwards the command to OWGW.
+        `configure` is rejected on this generic route and must use `/api/v1/devices/{serial}/configuration/push-direct`.
+      operationId: executeDeviceCommand
+      parameters:
+        - $ref: '#/components/parameters/DeviceSerialPath'
+        - name: command
+          in: path
+          required: true
+          description: Device command name (e.g. `reboot`, `blink`/`leds`, `telemetry`, `upgrade`, `trace`, `rtty`, `script`, `eventqueue`, `wifi_scan`/`wifiscan`, `factory_reset`/`factory`/`factoryreset`, `re_enroll`/`reenroll`)
+          schema:
+            type: string
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenericJsonObject'
+      responses:
+        '200':
+          description: Command execution response from OWGW
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericJsonObject'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/ws:
+    get:
+      tags:
+        - Events
+      summary: Stream real-time Device events over WebSocket
+      description: |
+        Upgrades the HTTP connection to a WebSocket stream for real-time Kafka-backed Device events (`connection`, `state`, `healthcheck`).
 
+        ### Protocol Lifecycle
+        1. **Handshake & In-Band Authentication**: Upgrades without upfront HTTP `Authorization` headers. Clients must send `token:<token>` (or `token:Bearer <token>`) as the first WebSocket text frame within **10 seconds**. Invalid format, invalid token (OWSEC), or authorization failure (OWPROV) returns a JSON error frame (`{"error":"..."}`) and closes the connection.
+        2. **Welcome Frame**: Upon successful authentication, the server sends:
+           ```json
+           {"success":"Welcome! Bienvenue! Bienvenidos!","sessionId":"<uuid>","allowedCount":42,"subscribedCount":0}
+           ```
+        3. **Viewport Subscription**: Clients may send text frames to update subscribed serial numbers (filtered to authorized serials):
+           ```json
+           {"serials":["60cf84f22290"]}
+           ```
+           The server responds with:
+           ```json
+           {"type":"subscription_ack","subscribedCount":1}
+           ```
+        4. **Keepalive Heartbeat**: Every **30 seconds**, the server sends `{"ping":true}` (outbound write timeout: 10 seconds). Client `"pong"` text frames are accepted and ignored.
+        5. **Periodic Authorization Revalidation**: Every **60 seconds**, the server revalidates the session token with OWSEC and refreshes authorized inventory with OWPROV:
+           - Token expired/revoked: emits `{"type":"error","error":"Session token expired or revoked. Terminating stream.","code":4401}` and terminates the session.
+           - Access revoked/refresh failed: emits `{"type":"error","error":"Access revoked or session terminated.","code":4403}` and terminates the session.
+      operationId: connectDeviceEventsWebSocket
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '101':
+          description: Switching Protocols — WebSocket stream established
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /ws:
+    get:
+      tags:
+        - Events
+      summary: Stream real-time Device events over WebSocket (legacy alias)
+      description: |
+        Alias for `/api/v1/ws` sharing the exact same WebSocket upgrade, first-frame `token:<token>` authentication (10s timeout), welcome frame, `{"serials":[...]}` / `subscription_ack` protocol, 30s `{"ping":true}` heartbeat, and 60s revalidation (`4401`/`4403` error termination frames).
+      operationId: connectDeviceEventsWebSocketAlias
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '101':
+          description: Switching Protocols — WebSocket stream established
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 components:
   securitySchemes:
     PublicTokenAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: "Bearer authentication token for Public API interface endpoints."
+      description: Bearer JWT authentication token for Public API interface endpoints.
+    PublicApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-KEY
+      description: API key header supported by the public authentication middleware (supported on `/api/v1/system`; Device, Policy, Property, and Authorization endpoints require `Authorization` Bearer JWT).
     PrivateInternalNameAuth:
       type: apiKey
       in: header
       name: X-INTERNAL-NAME
-      description: "Internal identifier header required on the Private API interface."
+      description: Internal identifier header required on the Private API interface.
     PrivateApiKeyAuth:
       type: apiKey
       in: header
       name: X-API-KEY
-      description: "API Key authorization header required on the Private API interface."
+      description: API Key authorization header required on the Private API interface.
+  parameters:
+    XRequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Unique correlation identifier for request tracing
+      schema:
+        type: string
+    XCorrelationIdHeader:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Distributed tracing correlation identifier
+      schema:
+        type: string
+    ScopeIdPath:
+      name: id
+      in: path
+      required: true
+      description: Authorized OWPROV Entity or Venue identifier
+      schema:
+        type: string
+    DeviceSerialPath:
+      name: serial
+      in: path
+      required: true
+      description: Device serial number (colons, hyphens, and case are normalized)
+      schema:
+        type: string
+        example: 60cf84f22290
+    PageIndexQuery:
+      name: pageIndex
+      in: query
+      description: Zero-based result page index
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    PageSizeQuery:
+      name: pageSize
+      in: query
+      description: Number of Devices returned per page. Values outside 1-500 use the service default of 25.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 25
+    DeviceSearchQuery:
+      name: search
+      in: query
+      description: Case-insensitive Device name, serial number, or description search
+      schema:
+        type: string
+    VenueFilterQuery:
+      name: venue
+      in: query
+      description: Restrict results to Devices directly assigned to this Venue identifier
+      schema:
+        type: string
+    AvailabilityFilterQuery:
+      name: availability
+      in: query
+      description: Restrict results by factual Device availability
+      schema:
+        type: string
+        enum:
+          - online
+          - offline
+          - unknown
+    DeviceTypeFilterQuery:
+      name: type
+      in: query
+      description: Case-insensitive Device type or Device group filter
+      schema:
+        type: string
+    AttentionFilterQuery:
+      name: attention
+      in: query
+      description: Restrict results to non-offline Devices with low (< 90) or unavailable sanity
+      schema:
+        type: string
+        enum:
+          - low-sanity
+          - sanity-unavailable
+    OwgwLimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of records to return from OWGW
+      schema:
+        type: integer
+        minimum: 1
+    OwgwOffsetQuery:
+      name: offset
+      in: query
+      required: false
+      description: Zero-based record offset forwarded to OWGW
+      schema:
+        type: integer
+        minimum: 0
+    OwgwNewestQuery:
+      name: newest
+      in: query
+      required: false
+      description: Return newest entries first
+      schema:
+        type: boolean
+    OwgwStartDateQuery:
+      name: startDate
+      in: query
+      required: false
+      description: Start timestamp filter forwarded to OWGW
+      schema:
+        type: integer
+        format: int64
+    OwgwEndDateQuery:
+      name: endDate
+      in: query
+      required: false
+      description: End timestamp filter forwarded to OWGW
+      schema:
+        type: integer
+        format: int64
+    OwgwLastOnlyQuery:
+      name: lastOnly
+      in: query
+      required: false
+      description: Restrict OWGW response to the latest record only
+      schema:
+        type: boolean
+  schemas:
+    GenericJsonObject:
+      type: object
+      additionalProperties: true
+      description: Pass-through JSON object payload from downstream OpenWiFi services
+    SuccessResponse:
+      type: object
+      required:
+        - success
+      properties:
+        success:
+          type: boolean
+          example: true
+    SystemCertificateInfo:
+      type: object
+      properties:
+        filename:
+          type: string
+          example: server.pem
+        expiresOn:
+          type: integer
+          format: int64
+          description: Unix timestamp in seconds
+          example: 1759654800
+    SystemInfoResponse:
+      type: object
+      required:
+        - version
+        - uptime
+        - start
+        - os
+        - processors
+        - hostname
+      properties:
+        version:
+          type: string
+          example: 0.1.0-e11d6df
+        uptime:
+          type: integer
+          format: int64
+          description: Process uptime in seconds
+          example: 3600
+        start:
+          type: integer
+          format: int64
+          description: Unix start timestamp in seconds
+          example: 1728100000
+        os:
+          type: string
+          example: linux
+        processors:
+          type: integer
+          example: 4
+        hostname:
+          type: string
+          example: mango-mdu-01
+        UI:
+          type: string
+          example: https://mdu.example.com
+        certificates:
+          type: array
+          items:
+            $ref: '#/components/schemas/SystemCertificateInfo'
+    SystemResourcesResponse:
+      type: object
+      required:
+        - numberOfFileDescriptors
+        - currRealMem
+        - peakRealMem
+        - currVirtMem
+        - peakVirtMem
+      properties:
+        numberOfFileDescriptors:
+          type: integer
+          example: 42
+        currRealMem:
+          type: integer
+          format: int64
+          description: Currently allocated heap memory in bytes
+          example: 15728640
+        peakRealMem:
+          type: integer
+          format: int64
+          description: Heap system memory obtained from OS in bytes
+          example: 31457280
+        currVirtMem:
+          type: integer
+          format: int64
+          description: Total system memory obtained from OS in bytes
+          example: 62914560
+        peakVirtMem:
+          type: integer
+          format: int64
+          description: Cumulative bytes allocated for heap objects
+          example: 73400320
+    SystemLogLevelItem:
+      type: object
+      required:
+        - tag
+        - value
+      properties:
+        tag:
+          type: string
+          example: HTTP
+        value:
+          type: string
+          example: INFO
+    SystemSetLogLevelRequest:
+      type: object
+      required:
+        - command
+        - subsystems
+      properties:
+        command:
+          type: string
+          enum:
+            - setloglevel
+          example: setloglevel
+        subsystems:
+          type: array
+          description: List of subsystem log level overrides (at least 1 subsystem required)
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SystemLogLevelItem'
+    SystemQueryRequest:
+      type: object
+      required:
+        - command
+      properties:
+        command:
+          type: string
+          enum:
+            - getloglevels
+            - getloglevelnames
+            - getsubsystemnames
+          example: getloglevels
+    SystemCommandSuccessResponse:
+      type: object
+      required:
+        - Code
+        - Operation
+        - Details
+      properties:
+        Code:
+          type: integer
+          example: 0
+        Operation:
+          type: string
+          example: POST
+        Details:
+          type: string
+          example: Command completed.
+    SystemLogLevelsResponse:
+      type: object
+      required:
+        - tagList
+      properties:
+        tagList:
+          type: array
+          items:
+            $ref: '#/components/schemas/SystemLogLevelItem'
+    SystemStringListResponse:
+      type: object
+      required:
+        - list
+      properties:
+        list:
+          type: array
+          items:
+            type: string
+          example:
+            - DEBUG
+            - INFO
+            - WARN
+            - ERROR
+    PropertyTreeNode:
+      type: object
+      required:
+        - id
+        - type
+        - name
+        - children
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum:
+            - property
+            - venue
+        name:
+          type: string
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyTreeNode'
+        summary:
+          $ref: '#/components/schemas/ScopeSummary'
+    ScopeSummary:
+      type: object
+      required:
+        - totalDevices
+        - onlineDevices
+        - offlineDevices
+        - unknownDevices
+        - statusMeasuredFor
+      properties:
+        totalDevices:
+          type: integer
+          minimum: 0
+        onlineDevices:
+          type: integer
+          minimum: 0
+        offlineDevices:
+          type: integer
+          minimum: 0
+        unknownDevices:
+          type: integer
+          minimum: 0
+        statusMeasuredFor:
+          type: integer
+          minimum: 0
+    PropertyTreeResponse:
+      type: object
+      required:
+        - nodes
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyTreeNode'
+    ApiError:
+      type: object
+      required:
+        - ErrorCode
+        - ErrorDescription
+      properties:
+        ErrorCode:
+          type: integer
+          description: HTTP status code or normalized application error code
+          example: 400
+        ErrorDescription:
+          type: string
+          description: Standard HTTP status description or high-level error summary
+          example: Bad Request
+        ErrorDetails:
+          type: string
+          description: Optional diagnostic details explaining the failure context
+          example: Invalid policy identifier
+    PolicyMetadata:
+      type: object
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Policy UUID
+          example: 523e4567-e89b-12d3-a456-426614174000
+        name:
+          type: string
+          description: Policy name
+          example: Network Operator
+        description:
+          type: string
+          description: Policy description
+          example: Monitor devices and manage network configuration.
+        entity:
+          type: string
+          description: Scope entity ID if entity-specific, or empty string if global
+          example: ''
+        venue:
+          type: string
+          description: Scope venue ID if venue-specific, or empty string if global
+          example: ''
+        created:
+          type: integer
+          format: int64
+          description: Creation Unix epoch timestamp (seconds)
+          example: 1725000000
+        modified:
+          type: integer
+          format: int64
+          description: Last modification Unix epoch timestamp (seconds)
+          example: 1725500000
+    UserPolicyScopeInfo:
+      type: object
+      required:
+        - entityId
+        - entityName
+        - venueId
+        - venueName
+      properties:
+        entityId:
+          type: string
+          format: uuid
+          description: Associated property (entity) UUID
+          example: e290f1ee-6c54-4b01-90e6-d701748f0851
+        entityName:
+          type: string
+          description: Associated property name
+          example: Sunrise Apartments
+        venueId:
+          type: string
+          description: Associated venue UUID, or empty string if assigned to whole property / all venues
+          example: f47ac10b-58cc-4372-a567-0e02b2c3d479
+        venueName:
+          type: string
+          description: Associated venue name, or 'All venues' if unscoped
+          example: All venues
+    UserWithPolicySummary:
+      type: object
+      required:
+        - id
+        - name
+        - email
+        - userRole
+        - scopedAssignmentsCount
+        - scopes
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: User unique identifier (UUID)
+          example: 4b96f542-2304-4c15-b19e-f43d21d93c50
+        name:
+          type: string
+          description: Full display name of the user
+          example: Anita Sharma
+        email:
+          type: string
+          format: email
+          description: User email address
+          example: anita@ipnx.example
+        userRole:
+          type: string
+          description: User role designation in OWSEC
+          example: noc
+        avatar:
+          type: string
+          description: User avatar identifier or URL
+          example: '1'
+        scopedAssignmentsCount:
+          type: integer
+          description: Number of scoped role assignments for this user under this policy
+          example: 2
+        scopes:
+          type: array
+          description: List of scoped role assignments for this user under this policy
+          items:
+            $ref: '#/components/schemas/UserPolicyScopeInfo'
+    PolicyOverviewResponse:
+      type: object
+      required:
+        - policy
+        - totalUsers
+        - totalScopedAssignments
+        - totalProperties
+        - totalVenues
+        - usersWithPolicy
+      properties:
+        policy:
+          $ref: '#/components/schemas/PolicyMetadata'
+        totalUsers:
+          type: integer
+          description: Total unique users assigned to roles using this policy
+          example: 9
+        totalScopedAssignments:
+          type: integer
+          description: Total scoped assignments (roles) actively using this policy
+          example: 14
+        totalProperties:
+          type: integer
+          description: Total unique properties (entities) where this policy is applied
+          example: 4
+        totalVenues:
+          type: integer
+          description: Total unique venues where this policy is applied
+          example: 12
+        usersWithPolicy:
+          type: array
+          description: List of unique users assigned to roles referencing this policy
+          items:
+            $ref: '#/components/schemas/UserWithPolicySummary'
+    PropertyMapDevice:
+      type: object
+      required:
+        - serialNumber
+        - availability
+      properties:
+        serialNumber:
+          type: string
+        name:
+          type: string
+        availability:
+          type: string
+          enum:
+            - online
+            - offline
+            - unknown
+        sanity:
+          type: number
+          format: double
+          nullable: true
+    PropertyMapNode:
+      type: object
+      required:
+        - id
+        - type
+        - name
+        - devices
+        - children
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum:
+            - property
+            - venue
+        name:
+          type: string
+        devices:
+          type: array
+          description: Devices assigned directly to this scope; descendants remain under child nodes
+          items:
+            $ref: '#/components/schemas/PropertyMapDevice'
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyMapNode'
+    DataQualityError:
+      type: object
+      required:
+        - source
+        - code
+        - retryable
+      properties:
+        source:
+          type: string
+          example: owgw
+        code:
+          type: string
+          example: STATUS_BATCH_UNAVAILABLE
+        retryable:
+          type: boolean
+    DataQuality:
+      type: object
+      description: Freshness and completeness metadata for Property operational reads (60-second cache freshness window; up to 120-second stale fallback).
+      required:
+        - state
+        - partial
+        - unknownDeviceCount
+        - asOf
+        - errors
+      properties:
+        state:
+          type: string
+          enum:
+            - complete
+            - partial
+            - stale
+          description: Completeness and freshness of the successful operational response (`complete` within 60s TTL, `stale` during 60s-120s background refresh fallback, `partial` when any OWGW status batch is incomplete or unavailable)
+        partial:
+          type: boolean
+          description: True when one or more operational status batches were incomplete or unavailable
+        unknownDeviceCount:
+          type: integer
+          minimum: 0
+        asOf:
+          type: string
+          format: date-time
+        errors:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/DataQualityError'
+    PropertyMapResponse:
+      type: object
+      required:
+        - nodes
+        - dataQuality
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyMapNode'
+        dataQuality:
+          $ref: '#/components/schemas/DataQuality'
+    PropertyPortfolioResponse:
+      type: object
+      required:
+        - nodes
+        - summary
+        - dataQuality
+        - propertyCount
+        - venueCount
+        - nestedVenueCount
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyTreeNode'
+        summary:
+          $ref: '#/components/schemas/ScopeSummary'
+        dataQuality:
+          $ref: '#/components/schemas/DataQuality'
+        propertyCount:
+          type: integer
+          minimum: 0
+        venueCount:
+          type: integer
+          minimum: 0
+        nestedVenueCount:
+          type: integer
+          minimum: 0
+    ChildScopeSummary:
+      type: object
+      required:
+        - id
+        - type
+        - name
+        - summary
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum:
+            - property
+            - venue
+        name:
+          type: string
+        summary:
+          $ref: '#/components/schemas/ScopeSummary'
+    ScopeOverviewResponse:
+      type: object
+      required:
+        - id
+        - type
+        - name
+        - summary
+        - children
+        - dataQuality
+        - includesDescendants
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          enum:
+            - property
+            - venue
+        name:
+          type: string
+        summary:
+          $ref: '#/components/schemas/ScopeSummary'
+        children:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChildScopeSummary'
+        dataQuality:
+          $ref: '#/components/schemas/DataQuality'
+        includesDescendants:
+          type: boolean
+          enum:
+            - true
+    PropertyDeviceItem:
+      type: object
+      required:
+        - serialNumber
+        - name
+        - availability
+        - connected
+        - statusKnown
+      properties:
+        serialNumber:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        deviceType:
+          type: string
+        deviceGroup:
+          type: string
+        entityId:
+          type: string
+        entityName:
+          type: string
+        venueId:
+          type: string
+        venueName:
+          type: string
+        availability:
+          type: string
+          enum:
+            - online
+            - offline
+            - unknown
+        connected:
+          type: boolean
+          description: Connection value when statusKnown is true; false otherwise
+        statusKnown:
+          type: boolean
+        ipAddress:
+          type: string
+        firmware:
+          type: string
+        lastContact:
+          description: OWGW last-contact value; its scalar representation depends on the controller response
+          anyOf:
+            - type: string
+            - type: integer
+              format: int64
+            - type: number
+            - type: boolean
+            - type: object
+            - type: array
+              items: {}
+        sanity:
+          type: number
+          format: double
+          nullable: true
+    ScopedDevicesResponse:
+      type: object
+      required:
+        - devices
+        - totalCount
+        - pageIndex
+        - pageSize
+        - totalPages
+        - summary
+        - dataQuality
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropertyDeviceItem'
+        totalCount:
+          type: integer
+          minimum: 0
+          description: Number of Devices matching the active query filters before pagination (whereas `summary` represents the complete selected scope)
+        pageIndex:
+          type: integer
+          minimum: 0
+        pageSize:
+          type: integer
+          minimum: 1
+          maximum: 500
+        totalPages:
+          type: integer
+          minimum: 1
+        summary:
+          $ref: '#/components/schemas/ScopeSummary'
+        dataQuality:
+          $ref: '#/components/schemas/DataQuality'
+    DeviceCommandAuthRequest:
+      type: object
+      required:
+        - serialNumber
+        - action
+      properties:
+        serialNumber:
+          type: string
+          example: 60cf84f22290
+        action:
+          type: string
+          example: REBOOT
+    DeviceCommandAuthResult:
+      type: object
+      required:
+        - allowed
+        - resource
+        - action
+        - serialNumber
+        - userId
+        - reason
+        - details
+      properties:
+        allowed:
+          type: boolean
+        resource:
+          type: string
+          example: deviceCommand
+        action:
+          type: string
+          example: REBOOT
+        serialNumber:
+          type: string
+          example: 60cf84f22290
+        userId:
+          type: string
+        policyId:
+          type: string
+        policyName:
+          type: string
+        reason:
+          type: string
+        details:
+          type: string
+    GatewayDeviceStatus:
+      type: object
+      additionalProperties: true
+      required:
+        - serialNumber
+        - connected
+        - hasGPS
+        - blackListed
+        - simulated
+        - restrictedDevice
+        - associations_2G
+        - associations_5G
+        - associations_6G
+        - rxBytes
+        - txBytes
+      properties:
+        serialNumber:
+          type: string
+        compatible:
+          type: string
+        deviceType:
+          type: string
+        connected:
+          type: boolean
+        sanity:
+          type: number
+          format: double
+          nullable: true
+        ipAddress:
+          type: string
+        macAddress:
+          type: string
+        memoryUsed:
+          type: number
+          format: double
+          nullable: true
+        load:
+          type: number
+          format: double
+          nullable: true
+        temperature:
+          type: number
+          format: double
+          nullable: true
+        firmware:
+          type: string
+        started:
+          type: integer
+          format: int64
+          nullable: true
+        locale:
+          type: string
+        lastContact:
+          anyOf:
+            - type: string
+            - type: integer
+              format: int64
+            - type: number
+            - type: boolean
+            - type: object
+            - type: array
+              items: {}
+        lastRecordedContact:
+          type: integer
+          format: int64
+          nullable: true
+        lastFWUpdate:
+          type: integer
+          format: int64
+          nullable: true
+        connectReason:
+          type: string
+        certificateExpiryDate:
+          type: integer
+          format: int64
+          nullable: true
+        hasRADIUSSessions:
+          anyOf:
+            - type: boolean
+            - type: number
+        hasGPS:
+          type: boolean
+        blackListed:
+          type: boolean
+        simulated:
+          type: boolean
+        restrictedDevice:
+          type: boolean
+        associations_2G:
+          type: integer
+        associations_5G:
+          type: integer
+        associations_6G:
+          type: integer
+        rxBytes:
+          type: integer
+          format: int64
+        txBytes:
+          type: integer
+          format: int64
+    DeviceFleetItem:
+      type: object
+      required:
+        - serialNumber
+        - name
+        - model
+        - deviceGroup
+        - deviceType
+        - connected
+        - ipAddress
+        - hasRADIUSSessions
+        - hasGPS
+        - blacklisted
+        - simulated
+        - restricted
+        - associationsTotal
+        - associations_2G
+        - associations_5G
+        - associations_6G
+        - rxBytes
+        - txBytes
+      properties:
+        serialNumber:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        model:
+          type: string
+        deviceGroup:
+          type: string
+        deviceType:
+          type: string
+        connected:
+          type: boolean
+        sanity:
+          type: number
+          format: double
+          nullable: true
+        ipAddress:
+          type: string
+        macAddress:
+          type: string
+        locale:
+          type: string
+        memoryUsedPct:
+          type: number
+          format: double
+          nullable: true
+        load:
+          type: number
+          format: double
+          nullable: true
+        temperature:
+          type: number
+          format: double
+          nullable: true
+        firmware:
+          type: string
+        uptimeSeconds:
+          type: integer
+          format: int64
+          nullable: true
+        started:
+          type: integer
+          format: int64
+          nullable: true
+        lastContact:
+          anyOf:
+            - type: string
+            - type: integer
+              format: int64
+            - type: number
+            - type: boolean
+            - type: object
+            - type: array
+              items: {}
+        lastContactTimestamp:
+          type: integer
+          format: int64
+          nullable: true
+        lastContactText:
+          type: string
+        lastRecordedContact:
+          type: integer
+          format: int64
+          nullable: true
+        lastFWUpdate:
+          type: integer
+          format: int64
+          nullable: true
+        connectReason:
+          type: string
+        certificateExpiryDate:
+          type: integer
+          format: int64
+          nullable: true
+        hasRADIUSSessions:
+          type: boolean
+        hasGPS:
+          type: boolean
+        blacklisted:
+          type: boolean
+        simulated:
+          type: boolean
+        restricted:
+          type: boolean
+        associationsTotal:
+          type: integer
+        associations_2G:
+          type: integer
+        associations_5G:
+          type: integer
+        associations_6G:
+          type: integer
+        rxBytes:
+          type: integer
+          format: int64
+        txBytes:
+          type: integer
+          format: int64
+        entityId:
+          type: string
+        entityName:
+          type: string
+        venueId:
+          type: string
+        venueName:
+          type: string
+        subscriberId:
+          type: string
+        subscriberEmail:
+          type: string
+        configId:
+          type: string
+        configName:
+          type: string
+    PaginatedDevicesResponse:
+      type: object
+      required:
+        - devices
+        - totalCount
+        - pageIndex
+        - pageSize
+        - totalPages
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeviceFleetItem'
+        totalCount:
+          type: integer
+          minimum: 0
+        pageIndex:
+          type: integer
+          minimum: 0
+        pageSize:
+          type: integer
+          minimum: 1
+          maximum: 500
+        totalPages:
+          type: integer
+          minimum: 1
+    BlacklistDevice:
+      type: object
+      additionalProperties: true
+      required:
+        - serialNumber
+        - reason
+      properties:
+        serialNumber:
+          type: string
+        reason:
+          type: string
+        author:
+          type: string
+        created:
+          type: integer
+          format: int64
+    BlacklistListResponse:
+      type: object
+      required:
+        - devices
+      properties:
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/BlacklistDevice'
+    AddBlacklistRequest:
+      type: object
+      required:
+        - serialNumber
+      properties:
+        serialNumber:
+          type: string
+          minLength: 1
+          description: Target Device serial number to blacklist
+        reason:
+          type: string
+          description: Reason for blacklisting; defaults to `Blocked by security operator` when omitted
+    AddDeviceBlacklistRequest:
+      type: object
+      properties:
+        serialNumber:
+          type: string
+          description: Optional; ignored because the path `serial` parameter takes precedence
+        reason:
+          type: string
+          description: Reason for blacklisting; defaults to `Blocked by security operator` when omitted
+    DeviceNoteInput:
+      type: object
+      required:
+        - note
+      properties:
+        note:
+          type: string
+          minLength: 1
+        created:
+          type: integer
+          format: int64
+          description: Accepted for UI compatibility; OWGW assigns the actual timestamp
+    DeviceNotesUpdateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - notes
+      properties:
+        serialNumber:
+          type: string
+          description: Optional; if provided must match the path `serial` parameter
+        notes:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/DeviceNoteInput'
+    DirectDeviceConfigurationRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - configuration
+      properties:
+        configuration:
+          type: object
+          minProperties: 1
+          additionalProperties: true
+          description: Non-empty uCentral configuration object containing device settings (a configuration containing only `uuid` is rejected with `400 Bad Request`)
+        when:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Optional scheduled execution Unix timestamp (seconds)
+  responses:
+    UnauthorizedError:
+      description: |
+        Authentication missing, invalid, or expired.
+        Shared authentication middleware returns a plain HTTP 401 (`text/plain`) response, whereas handlers and downstream services return a structured JSON `ApiError`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+        text/plain:
+          schema:
+            type: string
+            example: Unauthorized
+    UnauthorizedBareError:
+      description: Authentication missing, invalid, or expired (plain HTTP 401 status from shared authentication middleware)
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Unauthorized
+    ForbiddenError:
+      description: Insufficient permission to access the requested resource
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ConflictError:
+      description: Authorized inventory changed during pagination; retry the request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    InternalServerError:
+      description: Unexpected service error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    BadGatewayError:
+      description: Downstream service returned an invalid or inconsistent response
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    BackendUnavailableError:
+      description: Downstream dependency unavailable
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    BadRequestError:
+      description: Invalid request parameters or malformed input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFoundError:
+      description: Requested resource was not found in the caller's authorized scope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'

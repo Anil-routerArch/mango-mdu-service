@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
@@ -16,18 +17,22 @@ type ConsumerInterface interface {
 	Close() error
 }
 
+// DeviceEventCallback is invoked whenever a normalized device event is processed from Kafka.
+type DeviceEventCallback func(event *DeviceEvent)
+
 // KafkaEventConsumer consumes device events from Kafka and broadcasts them via Hub.
 type KafkaEventConsumer struct {
-	cfg      kafka.Config
-	hub      *Hub
-	consumer ConsumerInterface
-	topics   []string
-	logger   *slog.Logger
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	started  bool
+	cfg       kafka.Config
+	hub       *Hub
+	consumer  ConsumerInterface
+	topics    []string
+	logger    *slog.Logger
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	started   bool
+	callbacks []DeviceEventCallback
 }
 
 // NewKafkaConsumer creates a new KafkaEventConsumer instance.
@@ -51,6 +56,16 @@ func (kc *KafkaEventConsumer) SetConsumer(c ConsumerInterface) {
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
 	kc.consumer = c
+}
+
+// AddCallback registers a listener to be called whenever a device event is processed.
+func (kc *KafkaEventConsumer) AddCallback(cb DeviceEventCallback) {
+	if cb == nil {
+		return
+	}
+	kc.mu.Lock()
+	defer kc.mu.Unlock()
+	kc.callbacks = append(kc.callbacks, cb)
 }
 
 // Start launches the Kafka consumer subscription loop in the background.
@@ -138,13 +153,23 @@ func (kc *KafkaEventConsumer) Stop() error {
 
 // ProcessMessage parses a raw Kafka message and broadcasts the resulting event to the hub.
 func (kc *KafkaEventConsumer) ProcessMessage(topic string, key, value []byte) error {
-	event, err := ParseKafkaMessage(topic, key, value)
+	return kc.processMessage(topic, key, value, time.Time{})
+}
+
+func (kc *KafkaEventConsumer) processMessage(topic string, key, value []byte, producedAt time.Time) error {
+	event, err := ParseKafkaMessageAt(topic, key, value, producedAt)
 	if err != nil {
 		kc.logger.Debug("skipping unparseable kafka message", "topic", topic, "error", err)
 		return err
 	}
 
 	delivered := kc.hub.Broadcast(event)
+	kc.mu.Lock()
+	cbs := append([]DeviceEventCallback(nil), kc.callbacks...)
+	kc.mu.Unlock()
+	for _, cb := range cbs {
+		cb(event)
+	}
 	kc.logger.Debug("processed kafka device event",
 		"topic", topic,
 		"serial", event.SerialNumber,
@@ -159,6 +184,6 @@ func (kc *KafkaEventConsumer) handleKafkaMessage(ctx context.Context, msg *kafka
 	if msg == nil {
 		return nil
 	}
-	_ = kc.ProcessMessage(msg.Topic, msg.Key, msg.Value)
+	_ = kc.processMessage(msg.Topic, msg.Key, msg.Value, msg.Timestamp)
 	return nil
 }

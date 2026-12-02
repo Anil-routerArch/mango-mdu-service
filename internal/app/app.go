@@ -188,6 +188,14 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 	deviceService := services.NewDeviceService(owprovClient, owgwClient, rootLog)
 	deviceHandler := handlers.NewDeviceHandler(deviceService, rootLog)
 
+	propertyService := services.NewPropertyServiceWithConfig(
+		owprovClient,
+		owgwClient,
+		services.PropertyServiceConfig{StatusCacheShards: cfg.Property.StatusCacheShards},
+		rootLog,
+	)
+	propertyHandler := handlers.NewPropertyHandler(propertyService, rootLog)
+
 	// 7. Initialize Realtime Event Hub and Kafka Consumer
 	hub := events.NewHub(owprovClient, logger.Subsystem("event-hub"))
 	deviceEventsHandler := handlers.NewDeviceEventsHandler(hub, tokenValidator, logger.Subsystem("event-stream"))
@@ -195,6 +203,25 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		deviceEventsHandler.SetWriteTimeout(cfg.Server.WSWriteTimeout)
 	}
 	kafkaConsumer := events.NewKafkaConsumer(cfg.Kafka.Config, hub, logger.Subsystem("kafka-events"))
+	kafkaConsumer.AddCallback(func(event *events.DeviceEvent) {
+		if event == nil {
+			return
+		}
+		var sanity *float64
+		if event.Sanity != nil {
+			s := float64(*event.Sanity)
+			sanity = &s
+		}
+		propertyService.UpdateDeviceStatus(services.DeviceStatusUpdate{
+			EventType:            event.Type,
+			SerialNumber:         event.SerialNumber,
+			Connected:            event.Connected,
+			Sanity:               sanity,
+			IPAddress:            event.ConnectionIP,
+			ObservedAt:           time.Unix(event.Timestamp, 0),
+			SourceTimestampValid: event.SourceTimestampValid,
+		})
+	})
 
 	// 8. Assemble Fiber HTTP apps module
 	publicAuthConfig := auth.PublicAuthConfig{}
@@ -211,6 +238,7 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		TokenValidator:      tokenValidator,
 		AuthEnabled:         cfg.Auth.Enabled,
 		PolicyHandler:       policyHandler,
+		PropertyHandler:     propertyHandler,
 		DeviceHandler:       deviceHandler,
 		DeviceEventsHandler: deviceEventsHandler,
 	})

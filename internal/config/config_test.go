@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -13,6 +14,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("SYSTEM_URI_PRIVATE", "https://localhost:17010")
 	t.Setenv("SYSTEM_URI_PUBLIC", "https://localhost:16010")
 	t.Setenv("DISCOVERY_TOPIC", "service_events")
+	t.Setenv("PROPERTY_STATUS_CACHE_SHARDS", "64")
 
 	cfg, err := Load()
 	if err != nil {
@@ -50,5 +52,69 @@ func TestLoadDefaults(t *testing.T) {
 
 	if !cfg.Auth.Enabled {
 		t.Errorf("expected default Auth.Enabled to be true, got false")
+	}
+
+	if cfg.Property.StatusCacheShards != 64 {
+		t.Errorf("expected configured Property.StatusCacheShards to be 64, got %d", cfg.Property.StatusCacheShards)
+	}
+}
+
+func TestLoadDefaultsMissingPropertyStatusCacheShardsTo64(t *testing.T) {
+	t.Setenv("SERVICE_NAME", "mango-mdu-service")
+	t.Setenv("SERVICE_TYPE", "mango-mdu-service")
+	t.Setenv("SERVICE_VERSION", "dev")
+	t.Setenv("SYSTEM_URI_PRIVATE", "https://localhost:17010")
+	t.Setenv("SYSTEM_URI_PUBLIC", "https://localhost:16010")
+	t.Setenv("DISCOVERY_TOPIC", "service_events")
+	previous, existed := os.LookupEnv("PROPERTY_STATUS_CACHE_SHARDS")
+	if err := os.Unsetenv("PROPERTY_STATUS_CACHE_SHARDS"); err != nil {
+		t.Fatalf("unset PROPERTY_STATUS_CACHE_SHARDS: %v", err)
+	}
+	t.Cleanup(func() {
+		if existed {
+			_ = os.Setenv("PROPERTY_STATUS_CACHE_SHARDS", previous)
+		} else {
+			_ = os.Unsetenv("PROPERTY_STATUS_CACHE_SHARDS")
+		}
+	})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected missing PROPERTY_STATUS_CACHE_SHARDS to use its default: %v", err)
+	}
+	if cfg.Property.StatusCacheShards != 64 {
+		t.Fatalf("expected missing PROPERTY_STATUS_CACHE_SHARDS to default to 64, got %d", cfg.Property.StatusCacheShards)
+	}
+}
+
+func TestLoadRejectsOutOfRangePropertyStatusCacheShards(t *testing.T) {
+	t.Setenv("SERVICE_NAME", "mango-mdu-service")
+	t.Setenv("SERVICE_TYPE", "mango-mdu-service")
+	t.Setenv("SERVICE_VERSION", "dev")
+	t.Setenv("SYSTEM_URI_PRIVATE", "https://localhost:17010")
+	t.Setenv("SYSTEM_URI_PUBLIC", "https://localhost:16010")
+	t.Setenv("DISCOVERY_TOPIC", "service_events")
+	t.Setenv("PROPERTY_STATUS_CACHE_SHARDS", "0")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an out-of-range PROPERTY_STATUS_CACHE_SHARDS value to fail configuration loading")
+	}
+}
+
+func TestLoadPropertyStatusCacheShards(t *testing.T) {
+	t.Setenv("SERVICE_NAME", "mango-mdu-service")
+	t.Setenv("SERVICE_TYPE", "mango-mdu-service")
+	t.Setenv("SERVICE_VERSION", "dev")
+	t.Setenv("SYSTEM_URI_PRIVATE", "https://localhost:17010")
+	t.Setenv("SYSTEM_URI_PUBLIC", "https://localhost:16010")
+	t.Setenv("DISCOVERY_TOPIC", "service_events")
+	t.Setenv("PROPERTY_STATUS_CACHE_SHARDS", "128")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("expected no error loading Property cache configuration, got: %v", err)
+	}
+	if cfg.Property.StatusCacheShards != 128 {
+		t.Fatalf("expected configured shard count 128, got %d", cfg.Property.StatusCacheShards)
 	}
 }

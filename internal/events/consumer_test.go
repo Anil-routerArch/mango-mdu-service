@@ -58,6 +58,8 @@ func TestKafkaEventConsumer_ProcessMessage_BroadcastsToHub(t *testing.T) {
 	defer hub.UnregisterSession(session.ID)
 
 	kc := events.NewKafkaConsumer(kafka.Config{}, hub, nil)
+	callbackEvents := make(chan *events.DeviceEvent, 1)
+	kc.AddCallback(func(event *events.DeviceEvent) { callbackEvents <- event })
 
 	payload := `{
 		"system": {"id": 1, "host": "owgw"},
@@ -87,6 +89,15 @@ func TestKafkaEventConsumer_ProcessMessage_BroadcastsToHub(t *testing.T) {
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Errorf("timed out waiting for event on session channel")
+	}
+
+	select {
+	case event := <-callbackEvents:
+		if event.SerialNumber != "testdev1" || event.Type != "connection" {
+			t.Fatalf("callback received unexpected event: %+v", event)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("timed out waiting for event callback")
 	}
 }
 
@@ -120,5 +131,53 @@ func TestKafkaEventConsumer_StartAndStop(t *testing.T) {
 
 	if err := kc.Stop(); err != nil {
 		t.Fatalf("failed to stop kafka consumer: %v", err)
+	}
+}
+
+func TestKafkaEventConsumer_UsesBrokerTimestampFallback(t *testing.T) {
+	hub := events.NewHub(nil, nil)
+	kc := events.NewKafkaConsumer(kafka.Config{Brokers: []string{"localhost:9092"}}, hub, nil)
+	mockConsumer := newMockKafkaConsumer()
+	kc.SetConsumer(mockConsumer)
+	callbackEvents := make(chan *events.DeviceEvent, 1)
+	kc.AddCallback(func(event *events.DeviceEvent) { callbackEvents <- event })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := kc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer kc.Stop()
+
+	deadline := time.Now().Add(time.Second)
+	var handler kafka.Handler
+	for time.Now().Before(deadline) {
+		mockConsumer.mu.Lock()
+		handler = mockConsumer.handler
+		mockConsumer.mu.Unlock()
+		if handler != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if handler == nil {
+		t.Fatal("consumer handler was not registered")
+	}
+
+	producedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	payload := []byte(`{"payload":{"serial":"test-dev-1","sanity":95}}`)
+	if err := handler(ctx, &kafka.Message{
+		Topic: "healthcheck", Key: []byte("test-dev-1"), Value: payload, Timestamp: producedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case event := <-callbackEvents:
+		if event.Timestamp != producedAt.Unix() || !event.SourceTimestampValid {
+			t.Fatalf("broker timestamp did not reach normalized event: %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for callback")
 	}
 }
