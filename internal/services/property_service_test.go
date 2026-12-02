@@ -18,6 +18,8 @@ import (
 type fakePropertyProv struct {
 	tree             *models.OWProvTreeNode
 	treesByToken     map[string]*models.OWProvTreeNode
+	treeErr          error
+	treeErrByToken   map[string]error
 	inventory        map[string][]models.InventoryTag
 	inventoryByToken map[string]map[string][]models.InventoryTag
 	inventoryErr     map[string]error
@@ -31,18 +33,27 @@ type fakePropertyProv struct {
 func (f *fakePropertyProv) GetPropertyTree(ctx context.Context, token string, _ string, _ string) (*models.OWProvTreeNode, error) {
 	f.mu.Lock()
 	f.treeCalls++
+	delay := f.delay
+	treeErr := f.treeErr
+	if tokErr, ok := f.treeErrByToken[token]; ok {
+		treeErr = tokErr
+	}
+	tree := f.tree
+	if scopedTree := f.treesByToken[token]; scopedTree != nil {
+		tree = scopedTree
+	}
 	f.mu.Unlock()
-	if f.delay > 0 {
+	if delay > 0 {
 		select {
-		case <-time.After(f.delay):
+		case <-time.After(delay):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	if tree := f.treesByToken[token]; tree != nil {
-		return tree, nil
+	if treeErr != nil {
+		return nil, treeErr
 	}
-	return f.tree, nil
+	return tree, nil
 }
 
 func (f *fakePropertyProv) GetInventoryForScope(ctx context.Context, entityID, venueID, _, _, _ string) ([]models.InventoryTag, error) {
@@ -2019,5 +2030,151 @@ func TestProjectionGenerationPreventsPreDenialRefreshFromRestoringAccess(t *test
 	impl.projectionMu.RUnlock()
 	if cached {
 		t.Fatal("invalidated authorization projection was restored")
+	}
+}
+
+func TestExplicitTreeDenialInvalidatesCachedAuthorizationProjection(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusUnauthorized} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			prov := &fakePropertyProv{
+				tree: &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+				inventory: map[string][]models.InventoryTag{
+					"entity:property-a": {{SerialNumber: "aa", Name: "AP-A"}},
+				},
+			}
+			service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+			ctx := context.Background()
+
+			if _, err := service.GetMap(ctx, "operator-token", "req-1", "corr-1"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.GetMap(ctx, "other-token", "req-2", "corr-2"); err != nil {
+				t.Fatal(err)
+			}
+
+			prov.mu.Lock()
+			prov.treeErrByToken = map[string]error{
+				"operator-token": models.NewApiError(code, http.StatusText(code), "access revoked"),
+			}
+			prov.mu.Unlock()
+
+			tree, err := service.GetTree(ctx, "operator-token", "req-3", "corr-3")
+			var apiErr models.ApiError
+			if tree != nil || !errors.As(err, &apiErr) || apiErr.ErrorCode != code {
+				t.Fatalf("expected %d from GetTree, got tree=%+v err=%v", code, tree, err)
+			}
+
+			impl := service.(*propertyService)
+			operatorKey := principalCacheKey("operator-token")
+			otherKey := principalCacheKey("other-token")
+			impl.projectionMu.RLock()
+			_, operatorCached := impl.projections[operatorKey]
+			_, otherCached := impl.projections[otherKey]
+			guard := impl.projectionGuards[operatorKey]
+			var gen uint64
+			if guard != nil {
+				gen = guard.generation
+			}
+			impl.projectionMu.RUnlock()
+
+			if operatorCached {
+				t.Fatal("explicit GetTree denial did not invalidate operator cached projection")
+			}
+			if !otherCached {
+				t.Fatal("explicit GetTree denial invalidated another principal's cached projection")
+			}
+			if gen != 1 {
+				t.Fatalf("expected projection guard generation 1 after single GetTree denial, got %d", gen)
+			}
+
+			devices, err := service.GetDevices(ctx, "property", "property-a", "operator-token", "req-4", "corr-4", models.ScopedDevicesQuery{PageSize: 25})
+			if devices != nil || !errors.As(err, &apiErr) || apiErr.ErrorCode != code {
+				t.Fatalf("expected subsequent GetDevices to fail closed with %d, got devices=%+v err=%v", code, devices, err)
+			}
+		})
+	}
+}
+
+func TestTreeTransientFailureDoesNotInvalidateCachedAuthorizationProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "500", err: models.NewApiError(http.StatusInternalServerError, "Internal Server Error", "owprov error")},
+		{name: "503", err: models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "owprov unavailable")},
+		{name: "timeout", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &fakePropertyProv{
+				tree: &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+				inventory: map[string][]models.InventoryTag{
+					"entity:property-a": {{SerialNumber: "aa", Name: "AP-A"}},
+				},
+			}
+			service := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}})
+			ctx := context.Background()
+
+			if _, err := service.GetMap(ctx, "operator-token", "req-1", "corr-1"); err != nil {
+				t.Fatal(err)
+			}
+
+			prov.mu.Lock()
+			prov.treeErr = tc.err
+			prov.mu.Unlock()
+
+			if _, err := service.GetTree(ctx, "operator-token", "req-2", "corr-2"); err == nil {
+				t.Fatal("expected GetTree error for transient failure")
+			}
+
+			impl := service.(*propertyService)
+			operatorKey := principalCacheKey("operator-token")
+			impl.projectionMu.RLock()
+			_, operatorCached := impl.projections[operatorKey]
+			guard := impl.projectionGuards[operatorKey]
+			var gen uint64
+			if guard != nil {
+				gen = guard.generation
+			}
+			impl.projectionMu.RUnlock()
+
+			if !operatorCached {
+				t.Fatalf("transient GetTree failure (%s) invalidated cached authorization projection", tc.name)
+			}
+			if gen != 0 {
+				t.Fatalf("transient GetTree failure (%s) incremented guard generation to %d", tc.name, gen)
+			}
+
+			devices, err := service.GetDevices(ctx, "property", "property-a", "operator-token", "req-3", "corr-3", models.ScopedDevicesQuery{PageSize: 25})
+			if err != nil || len(devices.Devices) != 1 {
+				t.Fatalf("expected cached authorization projection to remain usable after transient error, got devices=%+v err=%v", devices, err)
+			}
+		})
+	}
+}
+
+func TestProjectionRefreshTreeDenialInvalidatesGenerationOnce(t *testing.T) {
+	prov := &fakePropertyProv{
+		treeErr: models.NewApiError(http.StatusForbidden, "Forbidden", "tree access revoked"),
+	}
+	service := NewPropertyService(prov, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	key := principalCacheKey("operator-token")
+
+	_, err := impl.refreshProjection(context.Background(), key, "operator-token", "req-1", "corr-1")
+	var apiErr models.ApiError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusForbidden {
+		t.Fatalf("expected 403 from refreshProjection, got %v", err)
+	}
+
+	impl.projectionMu.RLock()
+	guard := impl.projectionGuards[key]
+	var gen uint64
+	if guard != nil {
+		gen = guard.generation
+	}
+	impl.projectionMu.RUnlock()
+
+	if gen != 1 {
+		t.Fatalf("expected guard generation 1 for single refresh denial, got %d", gen)
 	}
 }

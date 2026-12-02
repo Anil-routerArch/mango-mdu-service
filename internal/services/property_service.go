@@ -244,7 +244,7 @@ func normalizeTreeNode(node models.OWProvTreeNode) models.PropertyTreeNode {
 	}
 }
 
-func (s *propertyService) GetTree(ctx context.Context, token, reqID, corrID string) (*models.PropertyTreeResponse, error) {
+func (s *propertyService) getTree(ctx context.Context, token, reqID, corrID string) (*models.PropertyTreeResponse, error) {
 	root, err := s.provClient.GetPropertyTree(ctx, token, reqID, corrID)
 	if err != nil {
 		return nil, err
@@ -266,6 +266,17 @@ func (s *propertyService) GetTree(ctx context.Context, token, reqID, corrID stri
 		return &models.PropertyTreeResponse{Nodes: nodes}, nil
 	}
 	return &models.PropertyTreeResponse{Nodes: []models.PropertyTreeNode{normalizeTreeNode(*root)}}, nil
+}
+
+func (s *propertyService) GetTree(ctx context.Context, token, reqID, corrID string) (*models.PropertyTreeResponse, error) {
+	tree, err := s.getTree(ctx, token, reqID, corrID)
+	if err != nil {
+		if isExplicitAuthorizationDenial(err) {
+			s.invalidateProjection(token)
+		}
+		return nil, err
+	}
+	return tree, nil
 }
 
 func findScope(nodes []models.PropertyTreeNode, scopeType, id string) (*models.PropertyTreeNode, bool) {
@@ -675,7 +686,7 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	ctx, cancel := context.WithTimeout(ctx, propertyAggregationTimeout)
 	defer cancel()
 
-	tree, err := s.GetTree(ctx, token, reqID, corrID)
+	tree, err := s.getTree(ctx, token, reqID, corrID)
 	if err != nil {
 		return nil, err
 	}
