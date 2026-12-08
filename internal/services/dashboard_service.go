@@ -122,10 +122,6 @@ func (s *propertyService) getDashboardOperationalSnapshot(ctx context.Context, s
 		}
 		_, serialMap, err := dashboardProjectionScope(projection, scopeType, scopeID)
 		if err != nil {
-			if attempt == 0 && scopeType != "all" {
-				s.invalidateProjection(token)
-				continue
-			}
 			return nil, err
 		}
 

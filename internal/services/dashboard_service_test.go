@@ -343,24 +343,52 @@ func TestDashboardCertificatesAreDeviceWiseBoundedAndAuthorizationScoped(t *test
 }
 
 func TestDashboardSummaryRejectsUnauthorizedScopeBeforeStatusLookup(t *testing.T) {
-	prov := &fakePropertyProv{
-		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
-		inventory: map[string][]models.InventoryTag{"entity:property-a": {{ID: "inv-a", SerialNumber: "aa"}}},
-	}
-	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}}}
-	_, dashboard := newDashboardTestServices(t, prov, gw)
+	prov := dashboardGatewayTestInventory()
+	gw := &fakePropertyGW{statuses: []models.GatewayDeviceStatus{{SerialNumber: "bb", Connected: true}}}
+	property, dashboard := newDashboardTestServices(t, prov, gw)
+	ctx := context.Background()
+	const token = "Bearer restricted"
+	query := models.DashboardSummaryQuery{ScopeType: "venue", ScopeID: "new-venue", Issue: "all", PageSize: 10}
 
-	_, err := dashboard.GetSummary(context.Background(), "Bearer restricted", "", "", models.DashboardSummaryQuery{
-		ScopeType: "venue", ScopeID: "foreign-venue", Issue: "all", PageSize: 10,
-	})
-	var apiErr models.ApiError
-	if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusNotFound {
-		t.Fatalf("expected authorization-safe 404, got %v", err)
+	assertScopeMissing := func() {
+		t.Helper()
+		_, err := dashboard.GetSummary(ctx, token, "", "", query)
+		var apiErr models.ApiError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusNotFound {
+			t.Fatalf("expected authorization-safe 404, got %v", err)
+		}
+	}
+	for range 3 {
+		assertScopeMissing()
+	}
+
+	prov.mu.Lock()
+	prov.tree.Venues = []models.OWProvTreeNode{{Type: "venue", Name: "New Venue", UUID: query.ScopeID}}
+	prov.inventory["venue:"+query.ScopeID] = []models.InventoryTag{{ID: "inv-b", SerialNumber: "bb"}}
+	prov.mu.Unlock()
+	assertScopeMissing()
+
+	prov.mu.Lock()
+	treeCalls, inventoryCalls := prov.treeCalls, prov.inventoryCalls
+	prov.mu.Unlock()
+	if treeCalls != 1 || inventoryCalls != 1 {
+		t.Fatalf("scope misses should reuse the fresh projection, got %d hierarchy and %d inventory calls", treeCalls, inventoryCalls)
 	}
 	gw.mu.Lock()
-	defer gw.mu.Unlock()
-	if gw.calls != 0 {
-		t.Fatalf("unauthorized scope must not trigger OWGW status retrieval, got %d calls", gw.calls)
+	statusCalls := gw.calls
+	gw.mu.Unlock()
+	if statusCalls != 0 {
+		t.Fatalf("unauthorized scope must not trigger OWGW status retrieval, got %d calls", statusCalls)
+	}
+
+	impl := property.(*propertyService)
+	impl.projectionMu.Lock()
+	impl.projections[principalCacheKey(token)].fetchedAt = time.Now().Add(-propertyCacheTTL)
+	impl.projectionMu.Unlock()
+
+	result, err := dashboard.GetSummary(ctx, token, "", "", query)
+	if err != nil || result.Scope.ID != query.ScopeID || result.Summary.OnlineDevices != 1 {
+		t.Fatalf("expected newly authorized venue after normal projection refresh, got %+v and %v", result, err)
 	}
 }
 
