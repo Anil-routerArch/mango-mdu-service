@@ -56,6 +56,12 @@ type DeviceStatusUpdate struct {
 	Connected            *bool
 	Sanity               *float64
 	IPAddress            string
+	MemoryUsed           *float64
+	Load                 *float64
+	Temperature          *float64
+	Associations2G       *int
+	Associations5G       *int
+	Associations6G       *int
 	ObservedAt           time.Time
 	SourceTimestampValid bool
 }
@@ -305,13 +311,13 @@ func collectSerials(node models.PropertyTreeNode, recursive bool, out map[string
 	}
 }
 
-func (s *propertyService) getStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError) {
+func (s *propertyService) getStatuses(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, error) {
 	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
 	if len(serials) == 0 {
-		return statuses, nil
+		return statuses, nil, nil
 	}
 	if s.gwClient == nil {
-		return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_UNAVAILABLE", Retryable: true}}
+		return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_UNAVAILABLE", Retryable: true}}, nil
 	}
 
 	batchCount := (len(serials) + propertyStatusBatchSize - 1) / propertyStatusBatchSize
@@ -320,6 +326,7 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	errorsOut := make([]models.DataQualityError, 0)
+	var authorizationErr error
 	for range workerCount {
 		wg.Add(1)
 		go func() {
@@ -339,7 +346,11 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 				values, err := s.gwClient.GetDevicesStatus(ctx, batch, token, reqID, corrID)
 				<-s.owgwLimiter
 				mu.Lock()
-				if err != nil {
+				if strictAuthorization && isExplicitAuthorizationDenial(err) {
+					if authorizationErr == nil {
+						authorizationErr = err
+					}
+				} else if err != nil {
 					errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true})
 				} else {
 					for _, status := range values {
@@ -366,13 +377,16 @@ enqueueLoop:
 	}
 	close(jobs)
 	wg.Wait()
+	if authorizationErr != nil {
+		return nil, nil, authorizationErr
+	}
 	if ctx.Err() != nil {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_CANCELLED", Retryable: true})
 	}
 	if len(statuses) < len(serials) && len(errorsOut) == 0 {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
 	}
-	return statuses, errorsOut
+	return statuses, errorsOut, nil
 }
 
 type operationalSnapshot struct {
@@ -414,6 +428,17 @@ type sharedInventoryEntry struct {
 	lastUsed         time.Time
 }
 
+type telemetryTimestamp struct {
+	at        time.Time
+	sourceAt  time.Time
+	trusted   bool
+	fromKafka bool
+}
+
+func (timestamp telemetryTimestamp) fresh(now time.Time) bool {
+	return !timestamp.at.IsZero() && now.Sub(timestamp.at) < propertyMaxStaleAge
+}
+
 type sharedStatusEntry struct {
 	status                 models.GatewayDeviceStatus
 	known                  bool
@@ -430,6 +455,12 @@ type sharedStatusEntry struct {
 	ipAddressAt            time.Time
 	ipAddressSourceAt      time.Time
 	ipAddressAtTrusted     bool
+	memoryTelemetry        telemetryTimestamp
+	loadTelemetry          telemetryTimestamp
+	temperatureTelemetry   telemetryTimestamp
+	associationsAt         time.Time
+	associationsSourceAt   time.Time
+	associationsAtTrusted  bool
 }
 
 type statusCacheShard struct {
@@ -540,6 +571,27 @@ func shouldApplyDeviceEvent(currentAt, currentSourceAt time.Time, currentTrusted
 	return !incomingSourceAt.Before(current)
 }
 
+func validTelemetry(value *float64) bool {
+	return value != nil && !math.IsNaN(*value) && !math.IsInf(*value, 0)
+}
+
+func applyKafkaTelemetry(target **float64, timestamp *telemetryTimestamp, incoming *float64, effectiveAt, sourceAt time.Time, trusted bool) bool {
+	if !validTelemetry(incoming) || !shouldApplyDeviceEvent(timestamp.at, timestamp.sourceAt, timestamp.trusted, sourceAt, trusted) {
+		return false
+	}
+	value := *incoming
+	*target = &value
+	*timestamp = telemetryTimestamp{at: effectiveAt, sourceAt: sourceAt, trusted: trusted, fromKafka: true}
+	return true
+}
+
+func clearDeviceAssociations(status *models.GatewayDeviceStatus) {
+	status.Associations2G = 0
+	status.Associations5G = 0
+	status.Associations6G = 0
+	status.AssociationsMeasured = false
+}
+
 // UpdateDeviceStatus updates one shared status entry. Authorization is never
 // inferred from this cache; every Property response is intersected with its
 // caller-specific OWPROV inventory projection before reading the entry.
@@ -565,6 +617,14 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.connectedAtTrusted = trusted
 		entry.known = true
 		entry.missingAt = time.Time{}
+		if !*update.Connected && shouldApplyDeviceEvent(entry.associationsAt, entry.associationsSourceAt, entry.associationsAtTrusted, sourceAt, trusted) {
+			// Advance the ordering boundary so a delayed pre-disconnect report
+			// cannot restore counts after the device reconnects.
+			clearDeviceAssociations(&entry.status)
+			entry.associationsAt = effectiveAt
+			entry.associationsSourceAt = sourceAt
+			entry.associationsAtTrusted = trusted
+		}
 		changed = true
 	}
 	if update.EventType == "healthcheck" && shouldApplyDeviceEvent(entry.sanityAt, entry.sanitySourceAt, entry.sanityAtTrusted, sourceAt, trusted) {
@@ -579,6 +639,25 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.ipAddressAt = effectiveAt
 		entry.ipAddressSourceAt = sourceAt
 		entry.ipAddressAtTrusted = trusted
+		changed = true
+	}
+	if update.EventType == "state" {
+		memoryChanged := applyKafkaTelemetry(&entry.status.MemoryUsed, &entry.memoryTelemetry, update.MemoryUsed, effectiveAt, sourceAt, trusted)
+		loadChanged := applyKafkaTelemetry(&entry.status.Load, &entry.loadTelemetry, update.Load, effectiveAt, sourceAt, trusted)
+		temperatureChanged := applyKafkaTelemetry(&entry.status.Temperature, &entry.temperatureTelemetry, update.Temperature, effectiveAt, sourceAt, trusted)
+		changed = changed || memoryChanged || loadChanged || temperatureChanged
+	}
+	// The three bands form one measurement. A partial update must not refresh
+	// the age of counts that the state event did not report.
+	if update.EventType == "state" && update.Associations2G != nil && update.Associations5G != nil && update.Associations6G != nil &&
+		shouldApplyDeviceEvent(entry.associationsAt, entry.associationsSourceAt, entry.associationsAtTrusted, sourceAt, trusted) {
+		entry.status.Associations2G = max(0, *update.Associations2G)
+		entry.status.Associations5G = max(0, *update.Associations5G)
+		entry.status.Associations6G = max(0, *update.Associations6G)
+		entry.status.AssociationsMeasured = true
+		entry.associationsAt = effectiveAt
+		entry.associationsSourceAt = sourceAt
+		entry.associationsAtTrusted = trusted
 		changed = true
 	}
 	if !changed {
@@ -940,6 +1019,14 @@ func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	if entry.ipAddressAt.After(latest) {
 		latest = entry.ipAddressAt
 	}
+	for _, at := range [...]time.Time{entry.memoryTelemetry.at, entry.loadTelemetry.at, entry.temperatureTelemetry.at} {
+		if at.After(latest) {
+			latest = at
+		}
+	}
+	if entry.associationsAt.After(latest) {
+		latest = entry.associationsAt
+	}
 	return latest
 }
 
@@ -951,10 +1038,23 @@ func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.Gatewa
 	if entry.ipAddressAt.IsZero() || now.Sub(entry.ipAddressAt) >= propertyMaxStaleAge {
 		status.IPAddress = ""
 	}
-	// Firmware and last-contact are not maintained by the current Kafka patch
+	if !entry.memoryTelemetry.fresh(now) {
+		status.MemoryUsed = nil
+	}
+	if !entry.loadTelemetry.fresh(now) {
+		status.Load = nil
+	}
+	if !entry.temperatureTelemetry.fresh(now) {
+		status.Temperature = nil
+	}
+	if entry.associationsAt.IsZero() || now.Sub(entry.associationsAt) >= propertyMaxStaleAge {
+		clearDeviceAssociations(&status)
+	}
+	// Firmware, certificate expiry, and last-contact are not maintained by the current Kafka patch
 	// stream. Do not expose them after the complete OWGW record has expired.
 	if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyMaxStaleAge {
 		status.Firmware = ""
+		status.CertificateExpiryDate = nil
 		status.LastContact = nil
 	}
 	return status
@@ -1026,6 +1126,14 @@ func mergeOWGWField(currentAt, currentSourceAt *time.Time, currentTrusted *bool,
 	return true
 }
 
+func mergeOWGWTelemetry(cached, incoming *float64, timestamp *telemetryTimestamp, fieldBaseline time.Time) *float64 {
+	if !validTelemetry(incoming) || !mergeOWGWField(&timestamp.at, &timestamp.sourceAt, &timestamp.trusted, fieldBaseline) {
+		return cached
+	}
+	timestamp.fromKafka = false
+	return incoming
+}
+
 func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
 	// Kafka source timestamps have second-level precision. Use the same precision
 	// for the OWGW ordering baseline so events from the same second follow the
@@ -1045,6 +1153,7 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			shard.mu.Unlock()
 			continue
 		}
+		owgwConnected := value.Connected
 		if !mergeOWGWField(&entry.connectedAt, &entry.connectedSourceAt, &entry.connectedAtTrusted, fieldBaseline) {
 			value.Connected = entry.status.Connected
 		}
@@ -1053,6 +1162,26 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		}
 		if !mergeOWGWField(&entry.ipAddressAt, &entry.ipAddressSourceAt, &entry.ipAddressAtTrusted, fieldBaseline) {
 			value.IPAddress = entry.status.IPAddress
+		}
+		value.MemoryUsed = mergeOWGWTelemetry(entry.status.MemoryUsed, value.MemoryUsed, &entry.memoryTelemetry, fieldBaseline)
+		value.Load = mergeOWGWTelemetry(entry.status.Load, value.Load, &entry.loadTelemetry, fieldBaseline)
+		if entry.temperatureTelemetry.fromKafka && entry.temperatureTelemetry.fresh(now) {
+			// OWGW only reads unit.temperature[0]. Keep the Kafka observation,
+			// which may come from radios[].temperature, without refreshing its age.
+			value.Temperature = entry.status.Temperature
+		} else {
+			value.Temperature = mergeOWGWTelemetry(entry.status.Temperature, value.Temperature, &entry.temperatureTelemetry, fieldBaseline)
+		}
+		if !mergeOWGWField(&entry.associationsAt, &entry.associationsSourceAt, &entry.associationsAtTrusted, fieldBaseline) {
+			value.Associations2G = entry.status.Associations2G
+			value.Associations5G = entry.status.Associations5G
+			value.Associations6G = entry.status.Associations6G
+			value.AssociationsMeasured = entry.status.AssociationsMeasured
+		} else if owgwConnected {
+			// OWGW reports zero both for no clients and before the first association report.
+			value.AssociationsMeasured = true
+		} else {
+			clearDeviceAssociations(&value)
 		}
 		entry.status = value
 		entry.known = true
@@ -1123,13 +1252,18 @@ func statusRefreshKey(serials []string) string {
 }
 
 func (s *propertyService) getSharedStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time) {
+	statuses, statusErrors, stale, asOf, _ := s.getSharedStatusesWithAuthorization(ctx, serials, token, reqID, corrID, false)
+	return statuses, statusErrors, stale, asOf
+}
+
+func (s *propertyService) getSharedStatusesWithAuthorization(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time, error) {
 	now := time.Now()
 	statuses, missing, stale, negativeCached, asOf := s.readStatusCache(serials, now)
 	if len(missing) == 0 {
 		if negativeCached {
-			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf
+			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf, nil
 		}
-		return statuses, nil, stale, asOf
+		return statuses, nil, stale, asOf, nil
 	}
 
 	missingSet := make(map[string]struct{}, len(missing))
@@ -1143,6 +1277,12 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 		missing []string
 	}
 	jobs := make([]refreshJob, 0, (len(ordered)+propertyStatusBatchSize-1)/propertyStatusBatchSize)
+	var refreshPrefix string
+	if strictAuthorization {
+		// OWGW refreshes use the caller's credential. Keep Dashboard denials
+		// separate from other callers and from best-effort Property refreshes.
+		refreshPrefix = "dashboard:" + principalCacheKey(token) + ":"
+	}
 	for start := 0; start < len(ordered); start += propertyStatusBatchSize {
 		end := min(start+propertyStatusBatchSize, len(ordered))
 		fullBatch := ordered[start:end]
@@ -1153,15 +1293,14 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 			}
 		}
 		if len(batchMissing) > 0 {
-			// The key is based on the stable authorized batch, not its transient
-			// missing subset. Equivalent principals therefore coalesce even while
-			// another request is progressively filling the shared cache.
-			jobs = append(jobs, refreshJob{key: statusRefreshKey(fullBatch), missing: batchMissing})
+			// Keep the batch key stable as requests fill the shared cache.
+			jobs = append(jobs, refreshJob{key: refreshPrefix + statusRefreshKey(fullBatch), missing: batchMissing})
 		}
 	}
 
 	var errsMu sync.Mutex
 	errs := make([]models.DataQualityError, 0)
+	var authorizationErr error
 	var cancellationOnce sync.Once
 	appendCancellation := func() {
 		cancellationOnce.Do(func() {
@@ -1186,7 +1325,10 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 						return []models.DataQualityError(nil), nil
 					}
 					started := time.Now()
-					values, batchErrs := s.getStatuses(ctx, stillMissing, token, reqID, corrID)
+					values, batchErrs, err := s.getStatuses(ctx, stillMissing, token, reqID, corrID, strictAuthorization)
+					if err != nil {
+						return nil, err
+					}
 					completedAt := time.Now()
 					s.mergeOWGWStatuses(values, started, completedAt)
 					if onlySuccessfulOWGWOmissions(batchErrs) {
@@ -1200,7 +1342,13 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 					appendCancellation()
 					return
 				case result := <-resultCh:
-					if result.Err != nil {
+					if strictAuthorization && isExplicitAuthorizationDenial(result.Err) {
+						errsMu.Lock()
+						if authorizationErr == nil {
+							authorizationErr = result.Err
+						}
+						errsMu.Unlock()
+					} else if result.Err != nil {
 						batchErrs = []models.DataQualityError{{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true}}
 					} else {
 						batchErrs, _ = result.Val.([]models.DataQualityError)
@@ -1224,6 +1372,9 @@ enqueueRefreshJobs:
 	}
 	close(jobCh)
 	wg.Wait()
+	if authorizationErr != nil {
+		return nil, nil, false, time.Time{}, authorizationErr
+	}
 	statuses, stillMissing, staleAfter, negativeAfter, refreshedAt := s.readStatusCache(serials, time.Now())
 	if (len(stillMissing) > 0 || negativeAfter) && len(errs) == 0 {
 		errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
@@ -1231,7 +1382,7 @@ enqueueRefreshJobs:
 	if !refreshedAt.IsZero() {
 		asOf = refreshedAt
 	}
-	return statuses, errs, staleAfter, asOf
+	return statuses, errs, staleAfter, asOf, nil
 }
 
 func isExplicitAuthorizationDenial(err error) bool {

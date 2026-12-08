@@ -11,6 +11,7 @@ type PublicDeps struct {
 	Subsystem           subsysteroutes.Config
 	PolicyHandler       *handlers.PolicyHandler
 	PropertyHandler     *handlers.PropertyHandler
+	DashboardHandler    *handlers.DashboardHandler
 	DeviceHandler       *handlers.DeviceHandler
 	DeviceEventsHandler *handlers.DeviceEventsHandler
 }
@@ -49,6 +50,12 @@ func RegisterPublic(app *fiber.App, deps PublicDeps) {
 		group.Get("/api/v1/properties/:id/devices", deps.PropertyHandler.GetPropertyDevices)
 		group.Get("/api/v1/venues/:id/overview", deps.PropertyHandler.GetVenueOverview)
 		group.Get("/api/v1/venues/:id/devices", deps.PropertyHandler.GetVenueDevices)
+	}
+
+	if deps.DashboardHandler != nil {
+		group.Get("/api/v1/dashboard/summary", deps.DashboardHandler.GetSummary)
+		group.Get("/api/v1/dashboard/certificates", deps.DashboardHandler.GetCertificates)
+		group.Get("/api/v1/dashboard/busiest-locations", deps.DashboardHandler.GetBusiestLocations)
 	}
 
 	// Register device routes

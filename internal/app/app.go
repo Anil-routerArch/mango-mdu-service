@@ -195,6 +195,12 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		rootLog,
 	)
 	propertyHandler := handlers.NewPropertyHandler(propertyService, rootLog)
+	dashboardService, err := services.NewDashboardService(propertyService)
+	if err != nil {
+		database.Close()
+		return nil, fmt.Errorf("failed to initialize Dashboard service: %w", err)
+	}
+	dashboardHandler := handlers.NewDashboardHandler(dashboardService, rootLog)
 
 	// 7. Initialize Realtime Event Hub and Kafka Consumer
 	hub := events.NewHub(owprovClient, logger.Subsystem("event-hub"))
@@ -212,12 +218,23 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 			s := float64(*event.Sanity)
 			sanity = &s
 		}
+		var memoryUsed *float64
+		if event.Type == "state" && event.MemoryTotal > 0 && event.MemoryTotal >= event.MemoryFree {
+			m := event.MemoryPct
+			memoryUsed = &m
+		}
 		propertyService.UpdateDeviceStatus(services.DeviceStatusUpdate{
 			EventType:            event.Type,
 			SerialNumber:         event.SerialNumber,
 			Connected:            event.Connected,
 			Sanity:               sanity,
 			IPAddress:            event.ConnectionIP,
+			MemoryUsed:           memoryUsed,
+			Load:                 event.Load5m,
+			Temperature:          event.Temperature,
+			Associations2G:       event.Associations2G,
+			Associations5G:       event.Associations5G,
+			Associations6G:       event.Associations6G,
 			ObservedAt:           time.Unix(event.Timestamp, 0),
 			SourceTimestampValid: event.SourceTimestampValid,
 		})
@@ -239,6 +256,7 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		AuthEnabled:         cfg.Auth.Enabled,
 		PolicyHandler:       policyHandler,
 		PropertyHandler:     propertyHandler,
+		DashboardHandler:    dashboardHandler,
 		DeviceHandler:       deviceHandler,
 		DeviceEventsHandler: deviceEventsHandler,
 	})

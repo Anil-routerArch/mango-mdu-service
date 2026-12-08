@@ -100,6 +100,7 @@ type GatewayDeviceStatus struct {
 	Associations2G        int      `json:"associations_2G"`
 	Associations5G        int      `json:"associations_5G"`
 	Associations6G        int      `json:"associations_6G"`
+	AssociationsMeasured  bool     `json:"-"`
 	RxBytes               uint64   `json:"rxBytes"`
 	TxBytes               uint64   `json:"txBytes"`
 }

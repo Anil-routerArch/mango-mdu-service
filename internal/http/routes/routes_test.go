@@ -22,6 +22,20 @@ func (d *dummyPolicyService) GetPolicyOverview(ctx context.Context, policyID, to
 	return &models.PolicyOverviewResponse{}, nil
 }
 
+type dummyDashboardService struct{}
+
+func (d *dummyDashboardService) GetSummary(context.Context, string, string, string, models.DashboardSummaryQuery) (*models.DashboardSummaryResponse, error) {
+	return &models.DashboardSummaryResponse{}, nil
+}
+
+func (d *dummyDashboardService) GetCertificates(context.Context, string, string, string, models.DashboardCertificateQuery) (*models.DashboardCertificatePage, error) {
+	return &models.DashboardCertificatePage{}, nil
+}
+
+func (d *dummyDashboardService) GetBusiestLocations(context.Context, string, string, string, models.DashboardBusiestLocationsQuery) (*models.DashboardBusiestLocationPage, error) {
+	return &models.DashboardBusiestLocationPage{}, nil
+}
+
 type dummyDeviceService struct{}
 
 func (d *dummyDeviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
@@ -104,6 +118,7 @@ func (d *dummyDeviceService) AuthorizeDeviceCommand(ctx context.Context, serial,
 
 func TestRouteVisibility(t *testing.T) {
 	policyHdlr := handlers.NewPolicyHandler(&dummyPolicyService{})
+	dashboardHdlr := handlers.NewDashboardHandler(&dummyDashboardService{})
 	deviceHdlr := handlers.NewDeviceHandler(&dummyDeviceService{})
 	eventsHdlr := handlers.NewDeviceEventsHandler(nil, nil)
 
@@ -113,6 +128,7 @@ func TestRouteVisibility(t *testing.T) {
 		AuthHandler:         func(c fiber.Ctx) error { return c.Next() },
 		Subsystem:           subsysteroutes.Config{},
 		PolicyHandler:       policyHdlr,
+		DashboardHandler:    dashboardHdlr,
 		DeviceHandler:       deviceHdlr,
 		DeviceEventsHandler: eventsHdlr,
 	}
@@ -135,6 +151,9 @@ func TestRouteVisibility(t *testing.T) {
 	hasWsRoute := false
 	hasRootWsRoute := false
 	hasCommandDeleteRoute := false
+	hasDashboardRoute := false
+	hasDashboardCertificatesRoute := false
+	hasDashboardBusiestLocationsRoute := false
 	for _, route := range publicApp.GetRoutes() {
 		if route.Path == "/api/v1/system" {
 			hasPublicSystemRoute = true
@@ -160,6 +179,15 @@ func TestRouteVisibility(t *testing.T) {
 		if route.Method == http.MethodDelete && route.Path == "/api/v1/devices/:serial/commands/:uuid" {
 			hasCommandDeleteRoute = true
 		}
+		if route.Path == "/api/v1/dashboard/summary" {
+			hasDashboardRoute = true
+		}
+		if route.Path == "/api/v1/dashboard/certificates" {
+			hasDashboardCertificatesRoute = true
+		}
+		if route.Path == "/api/v1/dashboard/busiest-locations" {
+			hasDashboardBusiestLocationsRoute = true
+		}
 	}
 	if !hasPublicSystemRoute {
 		t.Errorf("expected public app to register /api/v1/system route, but it did not")
@@ -169,6 +197,15 @@ func TestRouteVisibility(t *testing.T) {
 	}
 	if !hasDevicesRoute {
 		t.Errorf("expected public app to register /api/v1/devices route, but it did not")
+	}
+	if !hasDashboardRoute {
+		t.Errorf("expected public app to register /api/v1/dashboard/summary route")
+	}
+	if !hasDashboardCertificatesRoute {
+		t.Errorf("expected public app to register /api/v1/dashboard/certificates route")
+	}
+	if !hasDashboardBusiestLocationsRoute {
+		t.Errorf("expected public app to register /api/v1/dashboard/busiest-locations route")
 	}
 	if hasEventsRoute {
 		t.Errorf("expected public app NOT to register deprecated /api/v1/devices/events SSE route")

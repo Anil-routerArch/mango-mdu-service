@@ -146,6 +146,109 @@ func TestParseStateEvent_Success(t *testing.T) {
 	if len(event.Load) != 3 || event.Load[0] != 0.25 {
 		t.Errorf("unexpected load: %v", event.Load)
 	}
+	if event.Load5m == nil || *event.Load5m != 0.15 {
+		t.Errorf("expected 5m load 0.15, got %v", event.Load5m)
+	}
+}
+
+func TestParseStateEvent_ExtractsRadioTemperatureLocalTimeAndBandAssociations(t *testing.T) {
+	raw := `{
+		"system": {"id": 1, "host": "owgw.example.com"},
+		"payload": {
+			"serial": "60cf84f22290",
+			"state": {
+				"interfaces": [{
+					"ssids": [
+						{"band": "2G", "associations": [{"station": "11:22:33:44:55:66"}]},
+						{"radio": {"$ref": "#/radios/1"}, "associations": [{"station": "aa:bb:cc:dd:ee:01"}, {"station": "aa:bb:cc:dd:ee:02"}]}
+					]
+				}],
+				"radios": [
+					{"band": ["2G"], "temperature": 61},
+					{"band": ["5G"], "temperature": 63}
+				],
+				"unit": {
+					"load": [0.35, 0.34, 0.40],
+					"localtime": 1729850900,
+					"memory": {"free": 100000, "total": 200000}
+				}
+			}
+		}
+	}`
+
+	event, err := events.ParseKafkaMessage("state", []byte("60cf84f22290"), []byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !event.SourceTimestampValid || event.Timestamp != 1729850900 {
+		t.Fatalf("expected unit.localtime timestamp 1729850900, got %d (valid=%v)", event.Timestamp, event.SourceTimestampValid)
+	}
+	if event.Temperature == nil || *event.Temperature != 63.0 {
+		t.Fatalf("expected max radio fallback temp 63.0, got %v", event.Temperature)
+	}
+	if event.Load5m == nil || *event.Load5m != 0.34 {
+		t.Fatalf("expected 5m load 0.34, got %v", event.Load5m)
+	}
+	if event.Associations2G == nil || *event.Associations2G != 1 || event.Associations5G == nil || *event.Associations5G != 2 || event.Associations6G == nil || *event.Associations6G != 0 {
+		t.Fatalf("unexpected band associations: 2G=%v 5G=%v 6G=%v", event.Associations2G, event.Associations5G, event.Associations6G)
+	}
+}
+
+func TestParseStateEvent_AssociationMeasurementPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		want  *[3]int
+	}{
+		{name: "no interfaces", state: `{}`},
+		{name: "no SSIDs", state: `{"interfaces":[{"ssids":[]}]}`},
+		{name: "missing array", state: `{"interfaces":[{"ssids":[{"band":"5G"}]}]}`},
+		{name: "null array", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":null}]}]}`},
+		{name: "incomplete report", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":[{}]},{"band":"5G"}]}]}`},
+		{name: "explicit zero clients", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":[]}]}]}`, want: &[3]int{0, 0, 0}},
+		{name: "legacy radio channel mapping", state: `{"radios":[{"phy":"phy1","channel":[36]}],"interfaces":[{"ssids":[{"phy":"phy1","associations":[{}]}]}]}`, want: &[3]int{0, 1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"payload":{"serial":"60cf84f22290","state":` + tc.state + `}}`
+			event, err := events.ParseKafkaMessage("state", []byte("60cf84f22290"), []byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := [3]*int{event.Associations2G, event.Associations5G, event.Associations6G}
+			for i, count := range counts {
+				if tc.want == nil {
+					if count != nil {
+						t.Fatalf("unexpected association measurement for band index %d: %d", i, *count)
+					}
+				} else if count == nil || *count != tc.want[i] {
+					t.Fatalf("expected %d associations for band index %d, got %v", tc.want[i], i, count)
+				}
+			}
+		})
+	}
+}
+
+func TestParseStateEvent_PrefersUnitTemperatureAndNormalizesMillidegrees(t *testing.T) {
+	raw := `{
+		"payload": {
+			"serial": "60cf84f22290",
+			"state": {
+				"radios": [{"band": ["2G"], "temperature": 55}],
+				"unit": {
+					"temperature": [68500, 62000],
+					"localtime": 1729850950
+				}
+			}
+		}
+	}`
+
+	event, err := events.ParseKafkaMessage("state", []byte("60cf84f22290"), []byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if event.Temperature == nil || *event.Temperature != 68.5 {
+		t.Fatalf("expected unit temperature 68.5, got %v", event.Temperature)
+	}
 }
 
 func TestParseHealthcheckEvent_Success(t *testing.T) {

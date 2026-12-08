@@ -27,6 +27,7 @@ type Dependencies struct {
 	AuthEnabled         bool
 	PolicyHandler       *handlers.PolicyHandler
 	PropertyHandler     *handlers.PropertyHandler
+	DashboardHandler    *handlers.DashboardHandler
 	DeviceHandler       *handlers.DeviceHandler
 	DeviceEventsHandler *handlers.DeviceEventsHandler
 }
@@ -73,6 +74,7 @@ func NewModule(deps Dependencies) (*Module, error) {
 		Subsystem:           deps.SubsystemConfig,
 		PolicyHandler:       deps.PolicyHandler,
 		PropertyHandler:     deps.PropertyHandler,
+		DashboardHandler:    deps.DashboardHandler,
 		DeviceHandler:       deps.DeviceHandler,
 		DeviceEventsHandler: deps.DeviceEventsHandler,
 	})
