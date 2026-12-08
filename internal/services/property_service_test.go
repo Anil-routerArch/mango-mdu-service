@@ -1280,12 +1280,14 @@ func TestReadStatusCacheExpiresOperationalFieldsIndependently(t *testing.T) {
 	impl := service.(*propertyService)
 	now := time.Now()
 	sanity := 72.0
+	certificateExpiry := now.Add(30 * 24 * time.Hour).Unix()
 	shard := impl.statusShard("aa")
 	shard.mu.Lock()
 	shard.entries["aa"] = sharedStatusEntry{
 		status: models.GatewayDeviceStatus{
 			SerialNumber: "aa", Connected: true, Sanity: &sanity,
 			IPAddress: "192.0.2.10", Firmware: "old-firmware", LastContact: "old-contact",
+			CertificateExpiryDate: &certificateExpiry,
 		},
 		known:       true,
 		connectedAt: now.Add(-time.Second),
@@ -1301,7 +1303,7 @@ func TestReadStatusCacheExpiresOperationalFieldsIndependently(t *testing.T) {
 	if !status.Connected {
 		t.Fatalf("fresh connectivity evidence was discarded: %+v", status)
 	}
-	if status.Sanity != nil || status.IPAddress != "" || status.Firmware != "" || status.LastContact != nil {
+	if status.Sanity != nil || status.IPAddress != "" || status.Firmware != "" || status.CertificateExpiryDate != nil || status.LastContact != nil {
 		t.Fatalf("expired operational fields remained visible: %+v", status)
 	}
 	if len(missing) != 1 || !stale {
@@ -1313,7 +1315,7 @@ func TestReadStatusCacheExpiresOperationalFieldsIndependently(t *testing.T) {
 	shard.mu.RLock()
 	cached := shard.entries["aa"]
 	shard.mu.RUnlock()
-	if cached.status.Sanity == nil || cached.status.IPAddress == "" || cached.status.Firmware == "" || cached.status.LastContact == nil {
+	if cached.status.Sanity == nil || cached.status.IPAddress == "" || cached.status.Firmware == "" || cached.status.CertificateExpiryDate == nil || cached.status.LastContact == nil {
 		t.Fatalf("read-time sanitization mutated the shared cache: %+v", cached.status)
 	}
 
@@ -1330,7 +1332,7 @@ func TestReadStatusCacheExpiresOperationalFieldsIndependently(t *testing.T) {
 	if status.Sanity == nil || *status.Sanity != sanity || status.IPAddress != "192.0.2.10" {
 		t.Fatalf("fresh independently maintained fields were removed: %+v", status)
 	}
-	if status.Firmware != "" || status.LastContact != nil {
+	if status.Firmware != "" || status.CertificateExpiryDate != nil || status.LastContact != nil {
 		t.Fatalf("expired OWGW-only fields remained visible: %+v", status)
 	}
 }

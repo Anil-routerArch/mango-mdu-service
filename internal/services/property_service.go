@@ -56,6 +56,12 @@ type DeviceStatusUpdate struct {
 	Connected            *bool
 	Sanity               *float64
 	IPAddress            string
+	MemoryUsed           *float64
+	Load                 *float64
+	Temperature          *float64
+	Associations2G       *int
+	Associations5G       *int
+	Associations6G       *int
 	ObservedAt           time.Time
 	SourceTimestampValid bool
 }
@@ -430,6 +436,12 @@ type sharedStatusEntry struct {
 	ipAddressAt            time.Time
 	ipAddressSourceAt      time.Time
 	ipAddressAtTrusted     bool
+	telemetryAt            time.Time
+	telemetrySourceAt      time.Time
+	telemetryAtTrusted     bool
+	kafkaTempIngestedAt    time.Time
+	kafkaTempValue         float64
+	kafkaTempSet           bool
 }
 
 type statusCacheShard struct {
@@ -540,6 +552,15 @@ func shouldApplyDeviceEvent(currentAt, currentSourceAt time.Time, currentTrusted
 	return !incomingSourceAt.Before(current)
 }
 
+func hasStateTelemetryUpdate(update DeviceStatusUpdate) bool {
+	return update.MemoryUsed != nil ||
+		update.Load != nil ||
+		update.Temperature != nil ||
+		update.Associations2G != nil ||
+		update.Associations5G != nil ||
+		update.Associations6G != nil
+}
+
 // UpdateDeviceStatus updates one shared status entry. Authorization is never
 // inferred from this cache; every Property response is intersected with its
 // caller-specific OWPROV inventory projection before reading the entry.
@@ -565,6 +586,11 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.connectedAtTrusted = trusted
 		entry.known = true
 		entry.missingAt = time.Time{}
+		if !*update.Connected && shouldApplyDeviceEvent(entry.telemetryAt, entry.telemetrySourceAt, entry.telemetryAtTrusted, sourceAt, trusted) {
+			entry.status.Associations2G = 0
+			entry.status.Associations5G = 0
+			entry.status.Associations6G = 0
+		}
 		changed = true
 	}
 	if update.EventType == "healthcheck" && shouldApplyDeviceEvent(entry.sanityAt, entry.sanitySourceAt, entry.sanityAtTrusted, sourceAt, trusted) {
@@ -579,6 +605,36 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.ipAddressAt = effectiveAt
 		entry.ipAddressSourceAt = sourceAt
 		entry.ipAddressAtTrusted = trusted
+		changed = true
+	}
+	if update.EventType == "state" && hasStateTelemetryUpdate(update) && shouldApplyDeviceEvent(entry.telemetryAt, entry.telemetrySourceAt, entry.telemetryAtTrusted, sourceAt, trusted) {
+		if update.MemoryUsed != nil && !math.IsNaN(*update.MemoryUsed) && !math.IsInf(*update.MemoryUsed, 0) {
+			mem := *update.MemoryUsed
+			entry.status.MemoryUsed = &mem
+		}
+		if update.Load != nil && !math.IsNaN(*update.Load) && !math.IsInf(*update.Load, 0) {
+			loadVal := *update.Load
+			entry.status.Load = &loadVal
+		}
+		if update.Temperature != nil && !math.IsNaN(*update.Temperature) && !math.IsInf(*update.Temperature, 0) {
+			temp := *update.Temperature
+			entry.status.Temperature = &temp
+			entry.kafkaTempIngestedAt = ingestedAt
+			entry.kafkaTempValue = temp
+			entry.kafkaTempSet = true
+		}
+		if update.Associations2G != nil {
+			entry.status.Associations2G = max(0, *update.Associations2G)
+		}
+		if update.Associations5G != nil {
+			entry.status.Associations5G = max(0, *update.Associations5G)
+		}
+		if update.Associations6G != nil {
+			entry.status.Associations6G = max(0, *update.Associations6G)
+		}
+		entry.telemetryAt = effectiveAt
+		entry.telemetrySourceAt = sourceAt
+		entry.telemetryAtTrusted = trusted
 		changed = true
 	}
 	if !changed {
@@ -940,6 +996,9 @@ func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	if entry.ipAddressAt.After(latest) {
 		latest = entry.ipAddressAt
 	}
+	if entry.telemetryAt.After(latest) {
+		latest = entry.telemetryAt
+	}
 	return latest
 }
 
@@ -951,10 +1010,11 @@ func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.Gatewa
 	if entry.ipAddressAt.IsZero() || now.Sub(entry.ipAddressAt) >= propertyMaxStaleAge {
 		status.IPAddress = ""
 	}
-	// Firmware and last-contact are not maintained by the current Kafka patch
+	// Firmware, certificate expiry, and last-contact are not maintained by the current Kafka patch
 	// stream. Do not expose them after the complete OWGW record has expired.
 	if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) >= propertyMaxStaleAge {
 		status.Firmware = ""
+		status.CertificateExpiryDate = nil
 		status.LastContact = nil
 	}
 	return status
@@ -1053,6 +1113,20 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		}
 		if !mergeOWGWField(&entry.ipAddressAt, &entry.ipAddressSourceAt, &entry.ipAddressAtTrusted, fieldBaseline) {
 			value.IPAddress = entry.status.IPAddress
+		}
+		if !mergeOWGWField(&entry.telemetryAt, &entry.telemetrySourceAt, &entry.telemetryAtTrusted, fieldBaseline) {
+			value.MemoryUsed = entry.status.MemoryUsed
+			value.Load = entry.status.Load
+			value.Temperature = entry.status.Temperature
+			value.Associations2G = entry.status.Associations2G
+			value.Associations5G = entry.status.Associations5G
+			value.Associations6G = entry.status.Associations6G
+		} else if entry.kafkaTempSet && now.Sub(entry.kafkaTempIngestedAt) < propertyMaxStaleAge {
+			// OWGW's ConnectionState.temperature only reads unit.temperature[0] and
+			// retains prior session values when an AP only reports radios[].temperature.
+			// Keep the recent Kafka state temperature across OWGW polls until it expires.
+			temp := entry.kafkaTempValue
+			value.Temperature = &temp
 		}
 		entry.status = value
 		entry.known = true

@@ -239,6 +239,193 @@ paths:
           $ref: '#/components/responses/InternalServerError'
         '503':
           $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/dashboard/summary:
+    get:
+      tags:
+        - Dashboard
+      summary: Get the authorized operational Dashboard summary
+      description: |
+        Returns current connectivity, sanity coverage, and paginated attention locations for the caller's authorized Device assignments. `scopeType=all` means all scopes authorized for the caller, not an unrestricted platform-wide query. Authorization projections are never served beyond their fresh cache window; an explicit downstream denial invalidates the projection and fails closed.
+
+        Historical connectivity events, activity feeds, and unstable-Device history are not part of this endpoint because the current sources do not expose an authoritative durable history contract.
+      operationId: getDashboardSummary
+      parameters:
+        - name: scopeType
+          in: query
+          schema:
+            type: string
+            enum: [all, property, venue]
+            default: all
+        - name: scopeId
+          in: query
+          description: Required for `property` or `venue`; forbidden for `all`.
+          schema:
+            type: string
+        - name: issue
+          in: query
+          schema:
+            type: string
+            enum: [all, offline, unknown]
+            default: all
+        - name: search
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+        - name: pageIndex
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Authorized Dashboard snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardSummaryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/dashboard/certificates:
+    get:
+      tags:
+        - Dashboard
+      summary: Get paginated authorized Device certificate expirations
+      description: |
+        Returns a bounded, offset-paginated slice of caller-authorized Devices with known OWGW certificate expiry dates, filtered by `expired` (sorted most recently expired first) or `upcoming` (sorted soonest expiring first). Reuses the caller's strict OWPROV authorization projection and shared OWGW status cache.
+      operationId: getDashboardCertificates
+      parameters:
+        - name: scopeType
+          in: query
+          schema:
+            type: string
+            enum: [all, property, venue]
+            default: all
+        - name: scopeId
+          in: query
+          description: Required for `property` or `venue`; forbidden for `all`.
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [expired, upcoming]
+            default: expired
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Paginated authorized certificate expiry slice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardCertificatePage'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
+  /api/v1/dashboard/busiest-locations:
+    get:
+      tags:
+        - Dashboard
+      summary: Get paginated authorized locations ranked by connected clients
+      description: |
+        Returns an offset-paginated slice of caller-authorized Properties and Venues with at least one connected Wi-Fi client reported on online Devices, sorted descending by total connected clients. Reuses the caller's strict OWPROV authorization projection and shared OWGW/Kafka status cache.
+      operationId: getDashboardBusiestLocations
+      parameters:
+        - name: scopeType
+          in: query
+          schema:
+            type: string
+            enum: [all, property, venue]
+            default: all
+        - name: scopeId
+          in: query
+          description: Required for `property` or `venue`; forbidden for `all`.
+          schema:
+            type: string
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+        - $ref: '#/components/parameters/XRequestIdHeader'
+        - $ref: '#/components/parameters/XCorrelationIdHeader'
+      responses:
+        '200':
+          description: Paginated authorized busiest-location slice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardBusiestLocationPage'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGatewayError'
+        '503':
+          $ref: '#/components/responses/BackendUnavailableError'
   /api/v1/properties/tree:
     get:
       tags:
@@ -1549,6 +1736,289 @@ components:
             - INFO
             - WARN
             - ERROR
+    DashboardScope:
+      type: object
+      required: [type, name]
+      properties:
+        type:
+          type: string
+          enum: [all, property, venue]
+        id:
+          type: string
+          description: Omitted when type is `all`.
+        name:
+          type: string
+    DashboardSummary:
+      type: object
+      required:
+        - totalDevices
+        - onlineDevices
+        - offlineDevices
+        - unknownDevices
+        - statusMeasuredFor
+        - sanityMeasuredDevices
+        - sanityUnavailableDevices
+        - affectedLocations
+        - onlinePercent
+        - statusCoveragePercent
+      properties:
+        totalDevices: { type: integer, minimum: 0 }
+        onlineDevices: { type: integer, minimum: 0 }
+        offlineDevices: { type: integer, minimum: 0 }
+        unknownDevices: { type: integer, minimum: 0 }
+        statusMeasuredFor: { type: integer, minimum: 0 }
+        sanityMeasuredDevices:
+          type: integer
+          minimum: 0
+          description: Online Devices with a valid upstream sanity observation; no health threshold is inferred.
+        sanityUnavailableDevices:
+          type: integer
+          minimum: 0
+          description: Online Devices without a currently usable sanity observation.
+        affectedLocations: { type: integer, minimum: 0 }
+        onlinePercent:
+          type: number
+          format: double
+          nullable: true
+        statusCoveragePercent:
+          type: number
+          format: double
+          nullable: true
+    DashboardAttentionItem:
+      type: object
+      required:
+        - scopeType
+        - scopeId
+        - name
+        - visiblePath
+        - totalDevices
+        - onlineDevices
+        - offlineDevices
+        - unknownDevices
+        - affectedDevices
+        - primaryReason
+      properties:
+        scopeType:
+          type: string
+          enum: [property, venue]
+        scopeId: { type: string }
+        name: { type: string }
+        visiblePath:
+          type: array
+          items: { type: string }
+        totalDevices: { type: integer, minimum: 0 }
+        onlineDevices: { type: integer, minimum: 0 }
+        offlineDevices: { type: integer, minimum: 0 }
+        unknownDevices: { type: integer, minimum: 0 }
+        affectedDevices: { type: integer, minimum: 0 }
+        primaryReason:
+          type: string
+          enum: [offline, unknown]
+    DashboardAttention:
+      type: object
+      required: [items, pageIndex, pageSize, totalCount, totalPages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardAttentionItem'
+        pageIndex: { type: integer, minimum: 0 }
+        pageSize: { type: integer, minimum: 1, maximum: 50 }
+        totalCount: { type: integer, minimum: 0 }
+        totalPages: { type: integer, minimum: 0 }
+    DashboardDataQuality:
+      type: object
+      required:
+        - state
+        - partial
+        - inventoryAuthoritative
+        - unknownDeviceCount
+        - authorizationAsOf
+        - generatedAt
+        - errors
+      properties:
+        state:
+          type: string
+          enum: [complete, partial, stale]
+        partial: { type: boolean }
+        inventoryAuthoritative:
+          type: boolean
+          description: True because successful Dashboard responses require complete authorized OWPROV inventory resolution.
+        unknownDeviceCount: { type: integer, minimum: 0 }
+        asOf:
+          type: string
+          format: date-time
+        authorizationAsOf:
+          type: string
+          format: date-time
+          description: Time of the authorization projection used for this response.
+        generatedAt:
+          type: string
+          format: date-time
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/DataQualityError'
+    DashboardClients:
+      type: object
+      required: [totalClients, clients2G, clients5G, clients6G, devicesWithData]
+      properties:
+        totalClients: { type: integer, minimum: 0 }
+        clients2G: { type: integer, minimum: 0 }
+        clients5G: { type: integer, minimum: 0 }
+        clients6G: { type: integer, minimum: 0 }
+        devicesWithData:
+          type: integer
+          minimum: 0
+          description: Online Devices with known status contributing to client band totals.
+    DashboardBusiestLocationItem:
+      type: object
+      required:
+        - scopeType
+        - scopeId
+        - name
+        - visiblePath
+        - totalDevices
+        - onlineDevices
+        - devicesWithData
+        - totalClients
+        - clients2G
+        - clients5G
+        - clients6G
+      properties:
+        scopeType:
+          type: string
+          enum: [property, venue]
+        scopeId: { type: string }
+        name: { type: string }
+        visiblePath:
+          type: array
+          items: { type: string }
+        totalDevices: { type: integer, minimum: 0 }
+        onlineDevices: { type: integer, minimum: 0 }
+        devicesWithData: { type: integer, minimum: 0 }
+        totalClients: { type: integer, minimum: 0 }
+        clients2G: { type: integer, minimum: 0 }
+        clients5G: { type: integer, minimum: 0 }
+        clients6G: { type: integer, minimum: 0 }
+    DashboardBusiestLocations:
+      type: object
+      required: [totalCount, items]
+      properties:
+        totalCount: { type: integer, minimum: 0 }
+        items:
+          type: array
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/DashboardBusiestLocationItem'
+    DashboardBusiestLocationPage:
+      type: object
+      required: [scope, items, offset, limit, totalCount, dataQuality]
+      properties:
+        scope:
+          $ref: '#/components/schemas/DashboardScope'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardBusiestLocationItem'
+        offset: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 50 }
+        totalCount: { type: integer, minimum: 0 }
+        nextOffset: { type: integer, minimum: 0 }
+        dataQuality:
+          $ref: '#/components/schemas/DashboardDataQuality'
+    DashboardDistributionItem:
+      type: object
+      required: [name, count]
+      properties:
+        name: { type: string }
+        count: { type: integer, minimum: 0 }
+    DashboardDistribution:
+      type: object
+      required: [items, otherCount, unknownCount, distinctCount]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardDistributionItem'
+        otherCount: { type: integer, minimum: 0 }
+        unknownCount: { type: integer, minimum: 0 }
+        distinctCount: { type: integer, minimum: 0 }
+    DashboardCertificateItem:
+      type: object
+      required: [serialNumber, name, scopeType, scopeId, locationName, expiresAt]
+      properties:
+        serialNumber: { type: string }
+        name: { type: string }
+        scopeType:
+          type: string
+          enum: [property, venue]
+        scopeId: { type: string }
+        locationName: { type: string }
+        expiresAt:
+          type: string
+          format: date-time
+          description: Exact X.509 NotAfter timestamp reported by OWGW.
+    DashboardCertificates:
+      type: object
+      description: Certificate expiry observations for caller-authorized Devices. Lists are bounded and do not apply an expiring-soon threshold.
+      required: [knownExpiryDevices, unknownExpiryDevices, expiredDevices, expired, nextExpirations]
+      properties:
+        knownExpiryDevices: { type: integer, minimum: 0 }
+        unknownExpiryDevices: { type: integer, minimum: 0 }
+        expiredDevices: { type: integer, minimum: 0 }
+        expired:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/DashboardCertificateItem'
+        nextExpirations:
+          type: array
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/DashboardCertificateItem'
+    DashboardCertificatePage:
+      type: object
+      description: Paginated list of authorized Device certificate expiry observations.
+      required: [scope, status, items, offset, limit, totalCount, dataQuality]
+      properties:
+        scope:
+          $ref: '#/components/schemas/DashboardScope'
+        status:
+          type: string
+          enum: [expired, upcoming]
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardCertificateItem'
+        offset: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 50 }
+        totalCount: { type: integer, minimum: 0 }
+        nextOffset: { type: integer, minimum: 0 }
+        dataQuality:
+          $ref: '#/components/schemas/DashboardDataQuality'
+    DashboardSummaryResponse:
+      type: object
+      required: [scope, summary, clients, busiestLocations, firmware, models, certificates, attention, dataQuality]
+      properties:
+        scope:
+          $ref: '#/components/schemas/DashboardScope'
+        summary:
+          $ref: '#/components/schemas/DashboardSummary'
+        clients:
+          $ref: '#/components/schemas/DashboardClients'
+        busiestLocations:
+          $ref: '#/components/schemas/DashboardBusiestLocations'
+        firmware:
+          $ref: '#/components/schemas/DashboardDistribution'
+        models:
+          $ref: '#/components/schemas/DashboardDistribution'
+        certificates:
+          $ref: '#/components/schemas/DashboardCertificates'
+        attention:
+          $ref: '#/components/schemas/DashboardAttention'
+        dataQuality:
+          $ref: '#/components/schemas/DashboardDataQuality'
     PropertyTreeNode:
       type: object
       required:
