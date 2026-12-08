@@ -194,6 +194,40 @@ func TestParseStateEvent_ExtractsRadioTemperatureLocalTimeAndBandAssociations(t 
 	}
 }
 
+func TestParseStateEvent_AssociationMeasurementPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		want  *[3]int
+	}{
+		{name: "no interfaces", state: `{}`},
+		{name: "no SSIDs", state: `{"interfaces":[{"ssids":[]}]}`},
+		{name: "missing array", state: `{"interfaces":[{"ssids":[{"band":"5G"}]}]}`},
+		{name: "null array", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":null}]}]}`},
+		{name: "incomplete report", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":[{}]},{"band":"5G"}]}]}`},
+		{name: "explicit zero clients", state: `{"interfaces":[{"ssids":[{"band":"5G","associations":[]}]}]}`, want: &[3]int{0, 0, 0}},
+		{name: "legacy radio channel mapping", state: `{"radios":[{"phy":"phy1","channel":[36]}],"interfaces":[{"ssids":[{"phy":"phy1","associations":[{}]}]}]}`, want: &[3]int{0, 1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"payload":{"serial":"60cf84f22290","state":` + tc.state + `}}`
+			event, err := events.ParseKafkaMessage("state", []byte("60cf84f22290"), []byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			counts := [3]*int{event.Associations2G, event.Associations5G, event.Associations6G}
+			for i, count := range counts {
+				if tc.want == nil {
+					if count != nil {
+						t.Fatalf("unexpected association measurement for band index %d: %d", i, *count)
+					}
+				} else if count == nil || *count != tc.want[i] {
+					t.Fatalf("expected %d associations for band index %d, got %v", tc.want[i], i, count)
+				}
+			}
+		})
+	}
+}
+
 func TestParseStateEvent_PrefersUnitTemperatureAndNormalizesMillidegrees(t *testing.T) {
 	raw := `{
 		"payload": {

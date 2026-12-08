@@ -332,8 +332,15 @@ func extractStateAssociations(radios []stateRadioPayload, ifaces []stateInterfac
 	}
 
 	var c2, c5, c6 int
+	hasMeasurements := false
 	for _, iface := range ifaces {
 		for _, ssid := range iface.SSIDs {
+			// A missing or null array makes the snapshot incomplete. Only
+			// explicit arrays can replace the cached per-band totals.
+			if ssid.Associations == nil {
+				return nil, nil, nil
+			}
+			hasMeasurements = true
 			count := len(ssid.Associations)
 			if count == 0 {
 				continue
@@ -357,6 +364,9 @@ func extractStateAssociations(radios []stateRadioPayload, ifaces []stateInterfac
 				c2 += count
 			}
 		}
+	}
+	if !hasMeasurements {
+		return nil, nil, nil
 	}
 	return &c2, &c5, &c6
 }
