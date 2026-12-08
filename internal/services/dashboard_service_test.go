@@ -10,7 +10,7 @@ import (
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 )
 
-func newDashboardTestServices(t *testing.T, prov *fakePropertyProv, gw *fakePropertyGW) (PropertyService, DashboardService) {
+func newDashboardTestServices(t *testing.T, prov *fakePropertyProv, gw propertyGatewayClient) (PropertyService, DashboardService) {
 	t.Helper()
 	property := NewPropertyService(prov, gw)
 	dashboard, err := NewDashboardService(property)
@@ -18,6 +18,146 @@ func newDashboardTestServices(t *testing.T, prov *fakePropertyProv, gw *fakeProp
 		t.Fatalf("NewDashboardService failed: %v", err)
 	}
 	return property, dashboard
+}
+
+type dashboardGatewayFunc func(context.Context, []string, string) ([]models.GatewayDeviceStatus, error)
+
+func (f dashboardGatewayFunc) GetDevicesStatus(ctx context.Context, serials []string, token, _, _ string) ([]models.GatewayDeviceStatus, error) {
+	return f(ctx, serials, token)
+}
+
+func dashboardGatewayTestInventory() *fakePropertyProv {
+	return &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
+		inventory: map[string][]models.InventoryTag{"entity:property-a": {{ID: "inv-a", SerialNumber: "aa"}}},
+	}
+}
+
+func TestDashboardOWGWDenialInvalidatesFreshProjection(t *testing.T) {
+	requests := []struct {
+		name string
+		call func(DashboardService, context.Context, string) error
+	}{
+		{"summary", func(d DashboardService, ctx context.Context, token string) error {
+			_, err := d.GetSummary(ctx, token, "", "", models.DashboardSummaryQuery{ScopeType: "all", PageSize: 10})
+			return err
+		}},
+		{"certificates", func(d DashboardService, ctx context.Context, token string) error {
+			_, err := d.GetCertificates(ctx, token, "", "", models.DashboardCertificateQuery{ScopeType: "all", Status: "expired", Limit: 20})
+			return err
+		}},
+		{"busiest-locations", func(d DashboardService, ctx context.Context, token string) error {
+			_, err := d.GetBusiestLocations(ctx, token, "", "", models.DashboardBusiestLocationsQuery{ScopeType: "all", Limit: 20})
+			return err
+		}},
+	}
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, request := range requests {
+			t.Run(request.name+"/"+http.StatusText(code), func(t *testing.T) {
+				property, dashboard := newDashboardTestServices(t, dashboardGatewayTestInventory(), &fakePropertyGW{
+					err: models.NewApiError(code, http.StatusText(code)),
+				})
+				impl := property.(*propertyService)
+				ctx := context.Background()
+				token := "Bearer caller-a"
+				if _, err := impl.getFreshAuthorizationProjection(ctx, token, "", ""); err != nil {
+					t.Fatalf("prime the fresh projection: %v", err)
+				}
+				var apiErr models.ApiError
+				if err := request.call(dashboard, ctx, token); !errors.As(err, &apiErr) || apiErr.ErrorCode != code {
+					t.Fatalf("expected OWGW denial %d, got %v", code, err)
+				}
+				impl.projectionMu.RLock()
+				_, retained := impl.projections[principalCacheKey(token)]
+				impl.projectionMu.RUnlock()
+				if retained {
+					t.Fatal("the denied caller's projection was retained")
+				}
+			})
+		}
+	}
+}
+
+func TestDashboardOWGWServiceUnavailableKeepsPartialData(t *testing.T) {
+	property, dashboard := newDashboardTestServices(t, dashboardGatewayTestInventory(), &fakePropertyGW{
+		err: models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable"),
+	})
+	token := "Bearer caller-a"
+	result, err := dashboard.GetSummary(context.Background(), token, "", "", models.DashboardSummaryQuery{ScopeType: "all", PageSize: 10})
+	if err != nil || result.DataQuality.State != "partial" || result.Summary.TotalDevices != 1 || result.Summary.UnknownDevices != 1 {
+		t.Fatalf("expected partial data with authorized inventory, got %+v and %v", result, err)
+	}
+	impl := property.(*propertyService)
+	impl.projectionMu.RLock()
+	_, retained := impl.projections[principalCacheKey(token)]
+	impl.projectionMu.RUnlock()
+	if !retained {
+		t.Fatal("an operational outage invalidated the authorization projection")
+	}
+}
+
+func TestDashboardOWGWDenialIsIsolatedByCaller(t *testing.T) {
+	const deniedToken, allowedToken = "Bearer denied", "Bearer allowed"
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	property, dashboard := newDashboardTestServices(t, dashboardGatewayTestInventory(), dashboardGatewayFunc(
+		func(ctx context.Context, serials []string, token string) ([]models.GatewayDeviceStatus, error) {
+			if token == deniedToken {
+				started <- struct{}{}
+				select {
+				case <-release:
+					return nil, models.NewApiError(http.StatusForbidden, "Forbidden")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return []models.GatewayDeviceStatus{{SerialNumber: serials[0], Connected: true}}, nil
+		},
+	))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	query := models.DashboardSummaryQuery{ScopeType: "all", PageSize: 10}
+	denied := make(chan error, 1)
+	go func() {
+		_, err := dashboard.GetSummary(ctx, deniedToken, "", "", query)
+		denied <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("the denied caller did not start an OWGW request")
+	}
+	result, err := dashboard.GetSummary(ctx, allowedToken, "", "", query)
+	close(release)
+	if err != nil || result.Summary.OnlineDevices != 1 {
+		t.Fatalf("the allowed caller did not get its own OWGW response: %+v, %v", result, err)
+	}
+	select {
+	case err := <-denied:
+		var apiErr models.ApiError
+		if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusForbidden {
+			t.Fatalf("expected the denied caller to receive 403, got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the denied caller did not receive a response")
+	}
+	impl := property.(*propertyService)
+	impl.projectionMu.RLock()
+	defer impl.projectionMu.RUnlock()
+	if impl.projections[principalCacheKey(deniedToken)] != nil || impl.projections[principalCacheKey(allowedToken)] == nil {
+		t.Fatal("the denial must invalidate only the denied caller's projection")
+	}
+}
+
+func TestPropertyPortfolioOWGWDenialRemainsPartial(t *testing.T) {
+	property := NewPropertyService(dashboardGatewayTestInventory(), &fakePropertyGW{
+		err: models.NewApiError(http.StatusForbidden, "Forbidden"),
+	})
+	result, err := property.GetPortfolio(context.Background(), "Bearer caller-a", "", "")
+	if err != nil || result.DataQuality.State != "partial" || len(result.DataQuality.Errors) == 0 ||
+		result.DataQuality.Errors[0].Code != "STATUS_BATCH_UNAVAILABLE" {
+		t.Fatalf("expected the Property endpoint to preserve partial-data behavior, got %+v and %v", result, err)
+	}
 }
 
 func TestDashboardSummaryUsesAuthorizedAssignedInventory(t *testing.T) {

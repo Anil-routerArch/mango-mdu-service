@@ -147,7 +147,11 @@ func (s *propertyService) getDashboardOperationalSnapshot(ctx context.Context, s
 		for _, serial := range serialMap {
 			serials = append(serials, serial)
 		}
-		statuses, statusErrors, statusStale, asOf := s.getSharedStatuses(ctx, serials, token, reqID, corrID)
+		statuses, statusErrors, statusStale, asOf, err := s.getSharedStatusesWithAuthorization(ctx, serials, token, reqID, corrID, true)
+		if err != nil {
+			s.invalidateProjection(token)
+			return nil, err
+		}
 		state := "complete"
 		if len(statusErrors) > 0 {
 			state = "partial"

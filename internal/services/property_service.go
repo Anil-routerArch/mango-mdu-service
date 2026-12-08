@@ -311,13 +311,13 @@ func collectSerials(node models.PropertyTreeNode, recursive bool, out map[string
 	}
 }
 
-func (s *propertyService) getStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError) {
+func (s *propertyService) getStatuses(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, error) {
 	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
 	if len(serials) == 0 {
-		return statuses, nil
+		return statuses, nil, nil
 	}
 	if s.gwClient == nil {
-		return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_UNAVAILABLE", Retryable: true}}
+		return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_UNAVAILABLE", Retryable: true}}, nil
 	}
 
 	batchCount := (len(serials) + propertyStatusBatchSize - 1) / propertyStatusBatchSize
@@ -326,6 +326,7 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	errorsOut := make([]models.DataQualityError, 0)
+	var authorizationErr error
 	for range workerCount {
 		wg.Add(1)
 		go func() {
@@ -345,7 +346,11 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 				values, err := s.gwClient.GetDevicesStatus(ctx, batch, token, reqID, corrID)
 				<-s.owgwLimiter
 				mu.Lock()
-				if err != nil {
+				if strictAuthorization && isExplicitAuthorizationDenial(err) {
+					if authorizationErr == nil {
+						authorizationErr = err
+					}
+				} else if err != nil {
 					errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true})
 				} else {
 					for _, status := range values {
@@ -372,13 +377,16 @@ enqueueLoop:
 	}
 	close(jobs)
 	wg.Wait()
+	if authorizationErr != nil {
+		return nil, nil, authorizationErr
+	}
 	if ctx.Err() != nil {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_BATCH_CANCELLED", Retryable: true})
 	}
 	if len(statuses) < len(serials) && len(errorsOut) == 0 {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
 	}
-	return statuses, errorsOut
+	return statuses, errorsOut, nil
 }
 
 type operationalSnapshot struct {
@@ -1197,13 +1205,18 @@ func statusRefreshKey(serials []string) string {
 }
 
 func (s *propertyService) getSharedStatuses(ctx context.Context, serials []string, token, reqID, corrID string) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time) {
+	statuses, statusErrors, stale, asOf, _ := s.getSharedStatusesWithAuthorization(ctx, serials, token, reqID, corrID, false)
+	return statuses, statusErrors, stale, asOf
+}
+
+func (s *propertyService) getSharedStatusesWithAuthorization(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time, error) {
 	now := time.Now()
 	statuses, missing, stale, negativeCached, asOf := s.readStatusCache(serials, now)
 	if len(missing) == 0 {
 		if negativeCached {
-			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf
+			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf, nil
 		}
-		return statuses, nil, stale, asOf
+		return statuses, nil, stale, asOf, nil
 	}
 
 	missingSet := make(map[string]struct{}, len(missing))
@@ -1217,6 +1230,12 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 		missing []string
 	}
 	jobs := make([]refreshJob, 0, (len(ordered)+propertyStatusBatchSize-1)/propertyStatusBatchSize)
+	var refreshPrefix string
+	if strictAuthorization {
+		// OWGW refreshes use the caller's credential. Keep Dashboard denials
+		// separate from other callers and from best-effort Property refreshes.
+		refreshPrefix = "dashboard:" + principalCacheKey(token) + ":"
+	}
 	for start := 0; start < len(ordered); start += propertyStatusBatchSize {
 		end := min(start+propertyStatusBatchSize, len(ordered))
 		fullBatch := ordered[start:end]
@@ -1227,15 +1246,14 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 			}
 		}
 		if len(batchMissing) > 0 {
-			// The key is based on the stable authorized batch, not its transient
-			// missing subset. Equivalent principals therefore coalesce even while
-			// another request is progressively filling the shared cache.
-			jobs = append(jobs, refreshJob{key: statusRefreshKey(fullBatch), missing: batchMissing})
+			// Keep the batch key stable as requests fill the shared cache.
+			jobs = append(jobs, refreshJob{key: refreshPrefix + statusRefreshKey(fullBatch), missing: batchMissing})
 		}
 	}
 
 	var errsMu sync.Mutex
 	errs := make([]models.DataQualityError, 0)
+	var authorizationErr error
 	var cancellationOnce sync.Once
 	appendCancellation := func() {
 		cancellationOnce.Do(func() {
@@ -1260,7 +1278,10 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 						return []models.DataQualityError(nil), nil
 					}
 					started := time.Now()
-					values, batchErrs := s.getStatuses(ctx, stillMissing, token, reqID, corrID)
+					values, batchErrs, err := s.getStatuses(ctx, stillMissing, token, reqID, corrID, strictAuthorization)
+					if err != nil {
+						return nil, err
+					}
 					completedAt := time.Now()
 					s.mergeOWGWStatuses(values, started, completedAt)
 					if onlySuccessfulOWGWOmissions(batchErrs) {
@@ -1274,7 +1295,13 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 					appendCancellation()
 					return
 				case result := <-resultCh:
-					if result.Err != nil {
+					if strictAuthorization && isExplicitAuthorizationDenial(result.Err) {
+						errsMu.Lock()
+						if authorizationErr == nil {
+							authorizationErr = result.Err
+						}
+						errsMu.Unlock()
+					} else if result.Err != nil {
 						batchErrs = []models.DataQualityError{{Source: "owgw", Code: "STATUS_BATCH_UNAVAILABLE", Retryable: true}}
 					} else {
 						batchErrs, _ = result.Val.([]models.DataQualityError)
@@ -1298,6 +1325,9 @@ enqueueRefreshJobs:
 	}
 	close(jobCh)
 	wg.Wait()
+	if authorizationErr != nil {
+		return nil, nil, false, time.Time{}, authorizationErr
+	}
 	statuses, stillMissing, staleAfter, negativeAfter, refreshedAt := s.readStatusCache(serials, time.Now())
 	if (len(stillMissing) > 0 || negativeAfter) && len(errs) == 0 {
 		errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
@@ -1305,7 +1335,7 @@ enqueueRefreshJobs:
 	if !refreshedAt.IsZero() {
 		asOf = refreshedAt
 	}
-	return statuses, errs, staleAfter, asOf
+	return statuses, errs, staleAfter, asOf, nil
 }
 
 func isExplicitAuthorizationDenial(err error) bool {
