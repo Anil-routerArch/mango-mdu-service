@@ -1160,6 +1160,7 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			value.Associations6G = entry.status.Associations6G
 			value.AssociationsMeasured = entry.status.AssociationsMeasured
 		} else if owgwConnected {
+			// OWGW reports zero both for no clients and before the first association report.
 			value.AssociationsMeasured = true
 		} else {
 			clearDeviceAssociations(&value)

@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -30,6 +31,51 @@ func dashboardGatewayTestInventory() *fakePropertyProv {
 	return &fakePropertyProv{
 		tree:      &models.OWProvTreeNode{Type: "entity", Name: "Property A", UUID: "property-a"},
 		inventory: map[string][]models.InventoryTag{"entity:property-a": {{ID: "inv-a", SerialNumber: "aa"}}},
+	}
+}
+
+func TestDashboardSerializesEmptyDataQualityErrorsAsAnArray(t *testing.T) {
+	_, dashboard := newDashboardTestServices(t, dashboardGatewayTestInventory(), &fakePropertyGW{
+		statuses: []models.GatewayDeviceStatus{{SerialNumber: "aa", Connected: true}},
+	})
+	ctx := context.Background()
+	const token = "Bearer caller-a"
+	for _, request := range []struct {
+		name string
+		call func() (any, error)
+	}{
+		{"summary", func() (any, error) {
+			return dashboard.GetSummary(ctx, token, "", "", models.DashboardSummaryQuery{ScopeType: "all", PageSize: 10})
+		}},
+		{"certificates", func() (any, error) {
+			return dashboard.GetCertificates(ctx, token, "", "", models.DashboardCertificateQuery{ScopeType: "all", Status: "expired", Limit: 20})
+		}},
+		{"busiest-locations", func() (any, error) {
+			return dashboard.GetBusiestLocations(ctx, token, "", "", models.DashboardBusiestLocationsQuery{ScopeType: "all", Limit: 20})
+		}},
+	} {
+		t.Run(request.name, func(t *testing.T) {
+			response, err := request.call()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				DataQuality struct {
+					State  string          `json:"state"`
+					Errors json.RawMessage `json:"errors"`
+				} `json:"dataQuality"`
+			}
+			if err := json.Unmarshal(data, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.DataQuality.State != "complete" || string(body.DataQuality.Errors) != "[]" {
+				t.Fatalf("expected complete data with errors: [], got state %q and errors %s", body.DataQuality.State, body.DataQuality.Errors)
+			}
+		})
 	}
 }
 

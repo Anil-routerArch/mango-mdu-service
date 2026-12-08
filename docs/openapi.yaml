@@ -1870,7 +1870,11 @@ components:
         devicesWithData:
           type: integer
           minimum: 0
-          description: Online Devices with usable client association measurements, including measurements of zero clients.
+          description: >
+            Online Devices contributing OWGW-reported or Kafka-observed
+            client association counts, including zero counts.
+            OWGW-reported zero counts may represent either zero clients
+            or association telemetry not yet received.
     DashboardBusiestLocationItem:
       type: object
       required:

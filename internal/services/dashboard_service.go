@@ -451,7 +451,7 @@ func dashboardQuality(snapshot *dashboardOperationalSnapshot, unknownDevices int
 		State: snapshot.state, Partial: len(snapshot.statusErrors) > 0,
 		InventoryAuthoritative: true, UnknownDeviceCount: unknownDevices,
 		AuthorizationAsOf: snapshot.authorizationAt.UTC().Format(time.RFC3339),
-		GeneratedAt:       time.Now().UTC().Format(time.RFC3339), Errors: append([]models.DataQualityError(nil), snapshot.statusErrors...),
+		GeneratedAt:       time.Now().UTC().Format(time.RFC3339), Errors: append([]models.DataQualityError{}, snapshot.statusErrors...),
 	}
 	if !snapshot.asOf.IsZero() {
 		quality.AsOf = snapshot.asOf.UTC().Format(time.RFC3339)
@@ -712,7 +712,7 @@ func (s *dashboardService) GetSummary(ctx context.Context, token, reqID, corrID 
 		State: snapshot.state, Partial: len(snapshot.statusErrors) > 0,
 		InventoryAuthoritative: true, UnknownDeviceCount: total.unknown,
 		AuthorizationAsOf: snapshot.authorizationAt.UTC().Format(time.RFC3339),
-		GeneratedAt:       generatedAt.Format(time.RFC3339), Errors: append([]models.DataQualityError(nil), snapshot.statusErrors...),
+		GeneratedAt:       generatedAt.Format(time.RFC3339), Errors: append([]models.DataQualityError{}, snapshot.statusErrors...),
 	}
 	if !snapshot.asOf.IsZero() {
 		quality.AsOf = snapshot.asOf.UTC().Format(time.RFC3339)
