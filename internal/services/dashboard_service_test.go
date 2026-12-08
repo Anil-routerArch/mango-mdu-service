@@ -133,6 +133,12 @@ func TestDashboardOWGWServiceUnavailableKeepsPartialData(t *testing.T) {
 	if err != nil || result.DataQuality.State != "partial" || result.Summary.TotalDevices != 1 || result.Summary.UnknownDevices != 1 {
 		t.Fatalf("expected partial data with authorized inventory, got %+v and %v", result, err)
 	}
+	if result.DataQuality.AsOf != "" {
+		t.Fatalf("operational asOf must be omitted when status is unavailable, got %q", result.DataQuality.AsOf)
+	}
+	if result.DataQuality.AuthorizationAsOf == "" {
+		t.Fatal("authorization timestamp must remain available")
+	}
 	impl := property.(*propertyService)
 	impl.projectionMu.RLock()
 	_, retained := impl.projections[principalCacheKey(token)]

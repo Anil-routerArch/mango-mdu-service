@@ -1848,6 +1848,11 @@ components:
         asOf:
           type: string
           format: date-time
+          description: >
+            Timestamp of the oldest retained operational status evidence used
+            for this response. Omitted when no operational status evidence is
+            available. Authorization and individual telemetry observations
+            have their own timing.
         authorizationAsOf:
           type: string
           format: date-time

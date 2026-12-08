@@ -158,10 +158,6 @@ func (s *propertyService) getDashboardOperationalSnapshot(ctx context.Context, s
 		} else if statusStale {
 			state = "stale"
 		}
-		if asOf.IsZero() {
-			asOf = projection.fetchedAt
-		}
-
 		assignments := make(map[string]scopeAssignment, len(serialMap))
 		for norm := range serialMap {
 			assignment, ok := projection.assignments[norm]
