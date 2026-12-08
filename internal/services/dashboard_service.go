@@ -287,7 +287,7 @@ func dashboardSearchMatches(item models.DashboardAttentionItem, search string) b
 }
 
 func addDashboardClientObservation(clients *models.DashboardClients, status models.GatewayDeviceStatus, known bool) {
-	if !known || !status.Connected {
+	if !known || !status.Connected || !status.AssociationsMeasured {
 		return
 	}
 	c2 := max(0, status.Associations2G)

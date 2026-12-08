@@ -472,6 +472,127 @@ func TestDashboardReflectsFreshKafkaClientTelemetry(t *testing.T) {
 
 }
 
+func TestDashboardAssociationOrderingAndFreshness(t *testing.T) {
+	const serial = "aa"
+	base := time.Now().Truncate(time.Second).Add(-40 * time.Second)
+	newFixture := func(t *testing.T) (*propertyService, DashboardService) {
+		t.Helper()
+		property, dashboard := newDashboardTestServices(t, dashboardGatewayTestInventory(), &fakePropertyGW{
+			err: models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable"),
+		})
+		return property.(*propertyService), dashboard
+	}
+	merge := func(svc *propertyService, count int, online bool, started, at time.Time) {
+		svc.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+			serial: {SerialNumber: serial, Connected: online, Associations5G: count},
+		}, started, at)
+	}
+	updateAssociations := func(svc *propertyService, count int, at time.Time) {
+		zero := 0
+		svc.UpdateDeviceStatus(DeviceStatusUpdate{
+			EventType: "state", SerialNumber: serial, ObservedAt: at, SourceTimestampValid: true,
+			Associations2G: &zero, Associations5G: &count, Associations6G: &zero,
+		})
+	}
+	updateMemory := func(svc *propertyService, at time.Time) {
+		memory := 25.0
+		svc.UpdateDeviceStatus(DeviceStatusUpdate{
+			EventType: "state", SerialNumber: serial, ObservedAt: at, SourceTimestampValid: true, MemoryUsed: &memory,
+		})
+	}
+	getSummary := func(t *testing.T, dashboard DashboardService) *models.DashboardSummaryResponse {
+		t.Helper()
+		result, err := dashboard.GetSummary(context.Background(), "Bearer caller-a", "", "", models.DashboardSummaryQuery{
+			ScopeType: "all", Issue: "all", PageSize: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+
+	t.Run("memory update leaves associations independent of an overlapping OWGW refresh", func(t *testing.T) {
+		svc, dashboard := newFixture(t)
+		merge(svc, 1, true, base, base)
+		updateMemory(svc, base.Add(2*time.Second))
+		merge(svc, 8, true, base.Add(time.Second), base.Add(3*time.Second))
+
+		result := getSummary(t, dashboard)
+		if result.Clients.TotalClients != 8 || result.Clients.DevicesWithData != 1 {
+			t.Fatalf("expected newer OWGW client counts, got %+v", result.Clients)
+		}
+		statuses, _, _, _, _ := svc.readStatusCache([]string{serial}, time.Now())
+		if memory := statuses[serial].MemoryUsed; memory == nil || *memory != 25 {
+			t.Fatalf("expected the newer Kafka memory measurement, got %v", memory)
+		}
+	})
+
+	t.Run("newer Kafka associations survive older OWGW results and omissions", func(t *testing.T) {
+		svc, dashboard := newFixture(t)
+		merge(svc, 1, true, base, base)
+		updateAssociations(svc, 8, base.Add(2*time.Second))
+		merge(svc, 3, true, base.Add(time.Second), base.Add(3*time.Second))
+		svc.markMissingOWGWStatuses([]string{serial}, nil, base.Add(time.Second), base.Add(4*time.Second))
+
+		result := getSummary(t, dashboard)
+		if result.Clients.TotalClients != 8 || result.Clients.DevicesWithData != 1 || result.DataQuality.State != "complete" {
+			t.Fatalf("expected the newer Kafka counts without a missing marker, got %+v, %+v", result.Clients, result.DataQuality)
+		}
+	})
+
+	for _, source := range []string{"Kafka disconnect", "OWGW offline status"} {
+		t.Run(source+" blocks delayed associations after reconnect", func(t *testing.T) {
+			svc, dashboard := newFixture(t)
+			merge(svc, 20, true, base, base)
+			if source == "Kafka disconnect" {
+				offline := false
+				svc.UpdateDeviceStatus(DeviceStatusUpdate{
+					EventType: "connection", SerialNumber: serial, Connected: &offline,
+					ObservedAt: base.Add(20 * time.Second), SourceTimestampValid: true,
+				})
+			} else {
+				merge(svc, 20, false, base.Add(20*time.Second), base.Add(20*time.Second))
+			}
+			updateAssociations(svc, 20, base.Add(15*time.Second))
+			online := true
+			svc.UpdateDeviceStatus(DeviceStatusUpdate{
+				EventType: "connection", SerialNumber: serial, Connected: &online,
+				ObservedAt: base.Add(30 * time.Second), SourceTimestampValid: true,
+			})
+
+			result := getSummary(t, dashboard)
+			if result.Summary.OnlineDevices != 1 || result.Clients.TotalClients != 0 || result.Clients.DevicesWithData != 0 {
+				t.Fatalf("expected online with no current client measurement, got %+v, %+v", result.Summary, result.Clients)
+			}
+			updateAssociations(svc, 0, base.Add(31*time.Second))
+			result = getSummary(t, dashboard)
+			if result.Clients.TotalClients != 0 || result.Clients.DevicesWithData != 1 {
+				t.Fatalf("expected an explicit zero to count as a measurement, got %+v", result.Clients)
+			}
+		})
+	}
+
+	t.Run("expired associations do not contribute while connectivity stays fresh", func(t *testing.T) {
+		svc, dashboard := newFixture(t)
+		old := base.Add(-2 * propertyMaxStaleAge)
+		merge(svc, 8, true, old, old)
+		online := true
+		svc.UpdateDeviceStatus(DeviceStatusUpdate{
+			EventType: "connection", SerialNumber: serial, Connected: &online, ObservedAt: base, SourceTimestampValid: true,
+		})
+		updateMemory(svc, base)
+
+		result := getSummary(t, dashboard)
+		if result.Summary.OnlineDevices != 1 || result.Clients.TotalClients != 0 || result.Clients.DevicesWithData != 0 || result.BusiestLocations.TotalCount != 0 {
+			t.Fatalf("expected expired counts excluded from both Dashboard lists, got %+v, %+v, %+v", result.Summary, result.Clients, result.BusiestLocations)
+		}
+		page, err := dashboard.GetBusiestLocations(context.Background(), "Bearer caller-a", "", "", models.DashboardBusiestLocationsQuery{ScopeType: "all", Limit: 20})
+		if err != nil || page.TotalCount != 0 {
+			t.Fatalf("expected expired counts excluded from paginated busiest locations, got %+v and %v", page, err)
+		}
+	})
+}
+
 func TestDashboardGetCertificatesPaginatesAuthorizedResultsDeterministically(t *testing.T) {
 	now := time.Now().UTC()
 	var inventory []models.InventoryTag

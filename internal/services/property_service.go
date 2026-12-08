@@ -447,6 +447,9 @@ type sharedStatusEntry struct {
 	telemetryAt            time.Time
 	telemetrySourceAt      time.Time
 	telemetryAtTrusted     bool
+	associationsAt         time.Time
+	associationsSourceAt   time.Time
+	associationsAtTrusted  bool
 	kafkaTempIngestedAt    time.Time
 	kafkaTempValue         float64
 	kafkaTempSet           bool
@@ -563,10 +566,14 @@ func shouldApplyDeviceEvent(currentAt, currentSourceAt time.Time, currentTrusted
 func hasStateTelemetryUpdate(update DeviceStatusUpdate) bool {
 	return update.MemoryUsed != nil ||
 		update.Load != nil ||
-		update.Temperature != nil ||
-		update.Associations2G != nil ||
-		update.Associations5G != nil ||
-		update.Associations6G != nil
+		update.Temperature != nil
+}
+
+func clearDeviceAssociations(status *models.GatewayDeviceStatus) {
+	status.Associations2G = 0
+	status.Associations5G = 0
+	status.Associations6G = 0
+	status.AssociationsMeasured = false
 }
 
 // UpdateDeviceStatus updates one shared status entry. Authorization is never
@@ -594,10 +601,13 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.connectedAtTrusted = trusted
 		entry.known = true
 		entry.missingAt = time.Time{}
-		if !*update.Connected && shouldApplyDeviceEvent(entry.telemetryAt, entry.telemetrySourceAt, entry.telemetryAtTrusted, sourceAt, trusted) {
-			entry.status.Associations2G = 0
-			entry.status.Associations5G = 0
-			entry.status.Associations6G = 0
+		if !*update.Connected && shouldApplyDeviceEvent(entry.associationsAt, entry.associationsSourceAt, entry.associationsAtTrusted, sourceAt, trusted) {
+			// Advance the ordering boundary so a delayed pre-disconnect report
+			// cannot restore counts after the device reconnects.
+			clearDeviceAssociations(&entry.status)
+			entry.associationsAt = effectiveAt
+			entry.associationsSourceAt = sourceAt
+			entry.associationsAtTrusted = trusted
 		}
 		changed = true
 	}
@@ -631,18 +641,22 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 			entry.kafkaTempValue = temp
 			entry.kafkaTempSet = true
 		}
-		if update.Associations2G != nil {
-			entry.status.Associations2G = max(0, *update.Associations2G)
-		}
-		if update.Associations5G != nil {
-			entry.status.Associations5G = max(0, *update.Associations5G)
-		}
-		if update.Associations6G != nil {
-			entry.status.Associations6G = max(0, *update.Associations6G)
-		}
 		entry.telemetryAt = effectiveAt
 		entry.telemetrySourceAt = sourceAt
 		entry.telemetryAtTrusted = trusted
+		changed = true
+	}
+	// The three bands form one measurement. A partial update must not refresh
+	// the age of counts that the state event did not report.
+	if update.EventType == "state" && update.Associations2G != nil && update.Associations5G != nil && update.Associations6G != nil &&
+		shouldApplyDeviceEvent(entry.associationsAt, entry.associationsSourceAt, entry.associationsAtTrusted, sourceAt, trusted) {
+		entry.status.Associations2G = max(0, *update.Associations2G)
+		entry.status.Associations5G = max(0, *update.Associations5G)
+		entry.status.Associations6G = max(0, *update.Associations6G)
+		entry.status.AssociationsMeasured = true
+		entry.associationsAt = effectiveAt
+		entry.associationsSourceAt = sourceAt
+		entry.associationsAtTrusted = trusted
 		changed = true
 	}
 	if !changed {
@@ -1007,6 +1021,9 @@ func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	if entry.telemetryAt.After(latest) {
 		latest = entry.telemetryAt
 	}
+	if entry.associationsAt.After(latest) {
+		latest = entry.associationsAt
+	}
 	return latest
 }
 
@@ -1017,6 +1034,9 @@ func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.Gatewa
 	}
 	if entry.ipAddressAt.IsZero() || now.Sub(entry.ipAddressAt) >= propertyMaxStaleAge {
 		status.IPAddress = ""
+	}
+	if entry.associationsAt.IsZero() || now.Sub(entry.associationsAt) >= propertyMaxStaleAge {
+		clearDeviceAssociations(&status)
 	}
 	// Firmware, certificate expiry, and last-contact are not maintained by the current Kafka patch
 	// stream. Do not expose them after the complete OWGW record has expired.
@@ -1113,6 +1133,7 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			shard.mu.Unlock()
 			continue
 		}
+		owgwConnected := value.Connected
 		if !mergeOWGWField(&entry.connectedAt, &entry.connectedSourceAt, &entry.connectedAtTrusted, fieldBaseline) {
 			value.Connected = entry.status.Connected
 		}
@@ -1126,15 +1147,22 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 			value.MemoryUsed = entry.status.MemoryUsed
 			value.Load = entry.status.Load
 			value.Temperature = entry.status.Temperature
-			value.Associations2G = entry.status.Associations2G
-			value.Associations5G = entry.status.Associations5G
-			value.Associations6G = entry.status.Associations6G
 		} else if entry.kafkaTempSet && now.Sub(entry.kafkaTempIngestedAt) < propertyMaxStaleAge {
 			// OWGW's ConnectionState.temperature only reads unit.temperature[0] and
 			// retains prior session values when an AP only reports radios[].temperature.
 			// Keep the recent Kafka state temperature across OWGW polls until it expires.
 			temp := entry.kafkaTempValue
 			value.Temperature = &temp
+		}
+		if !mergeOWGWField(&entry.associationsAt, &entry.associationsSourceAt, &entry.associationsAtTrusted, fieldBaseline) {
+			value.Associations2G = entry.status.Associations2G
+			value.Associations5G = entry.status.Associations5G
+			value.Associations6G = entry.status.Associations6G
+			value.AssociationsMeasured = entry.status.AssociationsMeasured
+		} else if owgwConnected {
+			value.AssociationsMeasured = true
+		} else {
+			clearDeviceAssociations(&value)
 		}
 		entry.status = value
 		entry.known = true

@@ -1870,7 +1870,7 @@ components:
         devicesWithData:
           type: integer
           minimum: 0
-          description: Online Devices with known status contributing to client band totals.
+          description: Online Devices with usable client association measurements, including measurements of zero clients.
     DashboardBusiestLocationItem:
       type: object
       required:
