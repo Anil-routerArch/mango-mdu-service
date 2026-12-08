@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -1171,6 +1172,94 @@ func TestUntrustedKafkaTimestampCannotOverwriteTrustedField(t *testing.T) {
 	shard.mu.RUnlock()
 	if !untrustedEntry.known || !untrustedEntry.status.Connected || untrustedEntry.connectedAtTrusted {
 		t.Fatalf("untrusted event did not deterministically initialize unknown state: %+v", untrustedEntry)
+	}
+}
+
+func TestResourceTelemetryOrdersEachMeasurementIndependently(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	memory, load, temperature := 25.0, 0.2, 45.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "state", SerialNumber: "aa", ObservedAt: base, SourceTimestampValid: true,
+		MemoryUsed: &memory, Load: &load, Temperature: &temperature,
+	})
+
+	newMemory, invalidLoad := 60.0, math.NaN()
+	memoryAt := base.Add(20 * time.Second)
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "state", SerialNumber: "aa", ObservedAt: memoryAt, SourceTimestampValid: true,
+		MemoryUsed: &newMemory, Load: &invalidLoad,
+	})
+	entry := impl.statusShard("aa").entries["aa"]
+	if !entry.memoryTelemetry.at.Equal(memoryAt) || !entry.loadTelemetry.at.Equal(base) || !entry.temperatureTelemetry.at.Equal(base) {
+		t.Fatalf("partial state advanced the wrong timestamps: memory=%+v load=%+v temperature=%+v", entry.memoryTelemetry, entry.loadTelemetry, entry.temperatureTelemetry)
+	}
+
+	refreshStarted := base.Add(10 * time.Second)
+	gatewayLoad := 0.0
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true, MemoryUsed: &memory, Load: &gatewayLoad},
+	}, refreshStarted, base.Add(25*time.Second))
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "state", SerialNumber: "aa", ObservedAt: base.Add(5 * time.Second), SourceTimestampValid: true,
+		Load: &load,
+	})
+	entry = impl.statusShard("aa").entries["aa"]
+	if entry.status.MemoryUsed == nil || *entry.status.MemoryUsed != newMemory || !entry.memoryTelemetry.at.Equal(memoryAt) {
+		t.Fatalf("overlapping OWGW refresh overwrote newer Kafka memory: %+v", entry)
+	}
+	if entry.status.Load == nil || *entry.status.Load != gatewayLoad || !entry.loadTelemetry.at.Equal(refreshStarted) {
+		t.Fatalf("OWGW load was blocked by newer memory or overwritten by older Kafka load: %+v", entry)
+	}
+
+	invalidMemory := math.Inf(1)
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true, MemoryUsed: &invalidMemory},
+	}, base.Add(30*time.Second), base.Add(31*time.Second))
+	entry = impl.statusShard("aa").entries["aa"]
+	if entry.status.MemoryUsed == nil || *entry.status.MemoryUsed != newMemory || !entry.memoryTelemetry.at.Equal(memoryAt) ||
+		entry.status.Load == nil || *entry.status.Load != gatewayLoad || !entry.loadTelemetry.at.Equal(refreshStarted) {
+		t.Fatalf("invalid or missing OWGW data replaced a cached measurement: %+v", entry)
+	}
+}
+
+func TestKafkaTemperatureFallbackKeepsOriginalExpiry(t *testing.T) {
+	service := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{})
+	impl := service.(*propertyService)
+	base := time.Now().Add(-2 * propertyMaxStaleAge).UTC().Truncate(time.Second)
+	temperature, memory, load, gatewayTemperature := 45.0, 60.0, 0.2, 35.0
+	service.UpdateDeviceStatus(DeviceStatusUpdate{
+		EventType: "state", SerialNumber: "aa", ObservedAt: base, SourceTimestampValid: true,
+		Temperature: &temperature,
+	})
+	expiredAt := base.Add(propertyMaxStaleAge)
+	for _, pollTime := range []time.Time{base.Add(time.Second), expiredAt.Add(-time.Second)} {
+		impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+			"aa": {SerialNumber: "aa", Connected: true, MemoryUsed: &memory, Load: &load, Temperature: &gatewayTemperature},
+		}, pollTime, pollTime)
+		entry := impl.statusShard("aa").entries["aa"]
+		if entry.status.Temperature == nil || *entry.status.Temperature != temperature || !entry.temperatureTelemetry.at.Equal(base) {
+			t.Fatalf("OWGW poll changed the Kafka temperature or its timestamp: %+v", entry)
+		}
+	}
+
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true},
+	}, expiredAt, expiredAt)
+	statuses, _, _, _, _ := impl.readStatusCache([]string{"aa"}, expiredAt)
+	status := statuses["aa"]
+	if status.Temperature != nil || status.MemoryUsed == nil || *status.MemoryUsed != memory || status.Load == nil || *status.Load != load {
+		t.Fatalf("only the Kafka temperature should expire: %+v", status)
+	}
+
+	nextPoll := expiredAt.Add(time.Second)
+	impl.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"aa": {SerialNumber: "aa", Connected: true, Temperature: &gatewayTemperature},
+	}, nextPoll, nextPoll)
+	statuses, _, _, _, _ = impl.readStatusCache([]string{"aa"}, nextPoll)
+	if got := statuses["aa"].Temperature; got == nil || *got != gatewayTemperature {
+		t.Fatalf("expected OWGW temperature to replace the expired Kafka value, got %v", got)
 	}
 }
 

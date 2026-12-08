@@ -428,6 +428,17 @@ type sharedInventoryEntry struct {
 	lastUsed         time.Time
 }
 
+type telemetryTimestamp struct {
+	at        time.Time
+	sourceAt  time.Time
+	trusted   bool
+	fromKafka bool
+}
+
+func (timestamp telemetryTimestamp) fresh(now time.Time) bool {
+	return !timestamp.at.IsZero() && now.Sub(timestamp.at) < propertyMaxStaleAge
+}
+
 type sharedStatusEntry struct {
 	status                 models.GatewayDeviceStatus
 	known                  bool
@@ -444,15 +455,12 @@ type sharedStatusEntry struct {
 	ipAddressAt            time.Time
 	ipAddressSourceAt      time.Time
 	ipAddressAtTrusted     bool
-	telemetryAt            time.Time
-	telemetrySourceAt      time.Time
-	telemetryAtTrusted     bool
+	memoryTelemetry        telemetryTimestamp
+	loadTelemetry          telemetryTimestamp
+	temperatureTelemetry   telemetryTimestamp
 	associationsAt         time.Time
 	associationsSourceAt   time.Time
 	associationsAtTrusted  bool
-	kafkaTempIngestedAt    time.Time
-	kafkaTempValue         float64
-	kafkaTempSet           bool
 }
 
 type statusCacheShard struct {
@@ -563,10 +571,18 @@ func shouldApplyDeviceEvent(currentAt, currentSourceAt time.Time, currentTrusted
 	return !incomingSourceAt.Before(current)
 }
 
-func hasStateTelemetryUpdate(update DeviceStatusUpdate) bool {
-	return update.MemoryUsed != nil ||
-		update.Load != nil ||
-		update.Temperature != nil
+func validTelemetry(value *float64) bool {
+	return value != nil && !math.IsNaN(*value) && !math.IsInf(*value, 0)
+}
+
+func applyKafkaTelemetry(target **float64, timestamp *telemetryTimestamp, incoming *float64, effectiveAt, sourceAt time.Time, trusted bool) bool {
+	if !validTelemetry(incoming) || !shouldApplyDeviceEvent(timestamp.at, timestamp.sourceAt, timestamp.trusted, sourceAt, trusted) {
+		return false
+	}
+	value := *incoming
+	*target = &value
+	*timestamp = telemetryTimestamp{at: effectiveAt, sourceAt: sourceAt, trusted: trusted, fromKafka: true}
+	return true
 }
 
 func clearDeviceAssociations(status *models.GatewayDeviceStatus) {
@@ -625,26 +641,11 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.ipAddressAtTrusted = trusted
 		changed = true
 	}
-	if update.EventType == "state" && hasStateTelemetryUpdate(update) && shouldApplyDeviceEvent(entry.telemetryAt, entry.telemetrySourceAt, entry.telemetryAtTrusted, sourceAt, trusted) {
-		if update.MemoryUsed != nil && !math.IsNaN(*update.MemoryUsed) && !math.IsInf(*update.MemoryUsed, 0) {
-			mem := *update.MemoryUsed
-			entry.status.MemoryUsed = &mem
-		}
-		if update.Load != nil && !math.IsNaN(*update.Load) && !math.IsInf(*update.Load, 0) {
-			loadVal := *update.Load
-			entry.status.Load = &loadVal
-		}
-		if update.Temperature != nil && !math.IsNaN(*update.Temperature) && !math.IsInf(*update.Temperature, 0) {
-			temp := *update.Temperature
-			entry.status.Temperature = &temp
-			entry.kafkaTempIngestedAt = ingestedAt
-			entry.kafkaTempValue = temp
-			entry.kafkaTempSet = true
-		}
-		entry.telemetryAt = effectiveAt
-		entry.telemetrySourceAt = sourceAt
-		entry.telemetryAtTrusted = trusted
-		changed = true
+	if update.EventType == "state" {
+		memoryChanged := applyKafkaTelemetry(&entry.status.MemoryUsed, &entry.memoryTelemetry, update.MemoryUsed, effectiveAt, sourceAt, trusted)
+		loadChanged := applyKafkaTelemetry(&entry.status.Load, &entry.loadTelemetry, update.Load, effectiveAt, sourceAt, trusted)
+		temperatureChanged := applyKafkaTelemetry(&entry.status.Temperature, &entry.temperatureTelemetry, update.Temperature, effectiveAt, sourceAt, trusted)
+		changed = changed || memoryChanged || loadChanged || temperatureChanged
 	}
 	// The three bands form one measurement. A partial update must not refresh
 	// the age of counts that the state event did not report.
@@ -1018,8 +1019,10 @@ func latestStatusFieldTimestamp(entry sharedStatusEntry) time.Time {
 	if entry.ipAddressAt.After(latest) {
 		latest = entry.ipAddressAt
 	}
-	if entry.telemetryAt.After(latest) {
-		latest = entry.telemetryAt
+	for _, at := range [...]time.Time{entry.memoryTelemetry.at, entry.loadTelemetry.at, entry.temperatureTelemetry.at} {
+		if at.After(latest) {
+			latest = at
+		}
 	}
 	if entry.associationsAt.After(latest) {
 		latest = entry.associationsAt
@@ -1034,6 +1037,15 @@ func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.Gatewa
 	}
 	if entry.ipAddressAt.IsZero() || now.Sub(entry.ipAddressAt) >= propertyMaxStaleAge {
 		status.IPAddress = ""
+	}
+	if !entry.memoryTelemetry.fresh(now) {
+		status.MemoryUsed = nil
+	}
+	if !entry.loadTelemetry.fresh(now) {
+		status.Load = nil
+	}
+	if !entry.temperatureTelemetry.fresh(now) {
+		status.Temperature = nil
 	}
 	if entry.associationsAt.IsZero() || now.Sub(entry.associationsAt) >= propertyMaxStaleAge {
 		clearDeviceAssociations(&status)
@@ -1114,6 +1126,14 @@ func mergeOWGWField(currentAt, currentSourceAt *time.Time, currentTrusted *bool,
 	return true
 }
 
+func mergeOWGWTelemetry(cached, incoming *float64, timestamp *telemetryTimestamp, fieldBaseline time.Time) *float64 {
+	if !validTelemetry(incoming) || !mergeOWGWField(&timestamp.at, &timestamp.sourceAt, &timestamp.trusted, fieldBaseline) {
+		return cached
+	}
+	timestamp.fromKafka = false
+	return incoming
+}
+
 func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDeviceStatus, refreshStarted, now time.Time) {
 	// Kafka source timestamps have second-level precision. Use the same precision
 	// for the OWGW ordering baseline so events from the same second follow the
@@ -1143,16 +1163,14 @@ func (s *propertyService) mergeOWGWStatuses(values map[string]models.GatewayDevi
 		if !mergeOWGWField(&entry.ipAddressAt, &entry.ipAddressSourceAt, &entry.ipAddressAtTrusted, fieldBaseline) {
 			value.IPAddress = entry.status.IPAddress
 		}
-		if !mergeOWGWField(&entry.telemetryAt, &entry.telemetrySourceAt, &entry.telemetryAtTrusted, fieldBaseline) {
-			value.MemoryUsed = entry.status.MemoryUsed
-			value.Load = entry.status.Load
+		value.MemoryUsed = mergeOWGWTelemetry(entry.status.MemoryUsed, value.MemoryUsed, &entry.memoryTelemetry, fieldBaseline)
+		value.Load = mergeOWGWTelemetry(entry.status.Load, value.Load, &entry.loadTelemetry, fieldBaseline)
+		if entry.temperatureTelemetry.fromKafka && entry.temperatureTelemetry.fresh(now) {
+			// OWGW only reads unit.temperature[0]. Keep the Kafka observation,
+			// which may come from radios[].temperature, without refreshing its age.
 			value.Temperature = entry.status.Temperature
-		} else if entry.kafkaTempSet && now.Sub(entry.kafkaTempIngestedAt) < propertyMaxStaleAge {
-			// OWGW's ConnectionState.temperature only reads unit.temperature[0] and
-			// retains prior session values when an AP only reports radios[].temperature.
-			// Keep the recent Kafka state temperature across OWGW polls until it expires.
-			temp := entry.kafkaTempValue
-			value.Temperature = &temp
+		} else {
+			value.Temperature = mergeOWGWTelemetry(entry.status.Temperature, value.Temperature, &entry.temperatureTelemetry, fieldBaseline)
 		}
 		if !mergeOWGWField(&entry.associationsAt, &entry.associationsSourceAt, &entry.associationsAtTrusted, fieldBaseline) {
 			value.Associations2G = entry.status.Associations2G
