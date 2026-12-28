@@ -717,6 +717,13 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: availability
+          in: query
+          description: Filter the authorized inventory by known gateway connection status before pagination. Devices with unknown status are excluded from online and offline results.
+          schema:
+            type: string
+            enum: [all, online, offline]
+            default: all
         - $ref: '#/components/parameters/XRequestIdHeader'
         - $ref: '#/components/parameters/XCorrelationIdHeader'
       responses:
@@ -726,6 +733,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaginatedDevicesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':

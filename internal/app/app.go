@@ -185,15 +185,14 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 	policyService := services.NewPolicyService(owprovClient, owsecClient)
 	policyHandler := handlers.NewPolicyHandler(policyService, rootLog)
 
-	deviceService := services.NewDeviceService(owprovClient, owgwClient, rootLog)
-	deviceHandler := handlers.NewDeviceHandler(deviceService, rootLog)
-
 	propertyService := services.NewPropertyServiceWithConfig(
 		owprovClient,
 		owgwClient,
 		services.PropertyServiceConfig{StatusCacheShards: cfg.Property.StatusCacheShards},
 		rootLog,
 	)
+	deviceService := services.NewDeviceServiceWithAvailability(owprovClient, owgwClient, propertyService, rootLog)
+	deviceHandler := handlers.NewDeviceHandler(deviceService, rootLog)
 	propertyHandler := handlers.NewPropertyHandler(propertyService, rootLog)
 	dashboardService, err := services.NewDashboardService(propertyService)
 	if err != nil {

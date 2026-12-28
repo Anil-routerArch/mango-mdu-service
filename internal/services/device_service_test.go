@@ -183,7 +183,7 @@ func TestDeviceService_GetDevices_Success(t *testing.T) {
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestDeviceService_GetDevices_PreservesHardwareSkuAndPlatformGroup(t *testin
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestDeviceService_GetDevices_GatewayGracefulDegradation(t *testing.T) {
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("expected graceful degradation, got error: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestDeviceService_GetDevices_NoSanityWhenConnectedButUnmeasured(t *testing.
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestDeviceService_GetDevices_GatewayUnavailable_NoFakeFirmware(t *testing.T
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

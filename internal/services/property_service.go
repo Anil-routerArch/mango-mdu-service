@@ -44,6 +44,7 @@ type PropertyService interface {
 	GetPortfolio(ctx context.Context, token, reqID, corrID string) (*models.PropertyPortfolioResponse, error)
 	GetOverview(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*models.ScopeOverviewResponse, error)
 	GetDevices(ctx context.Context, scopeType, scopeID, token, reqID, corrID string, query models.ScopedDevicesQuery) (*models.ScopedDevicesResponse, error)
+	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool) ([]string, map[string]models.GatewayDeviceStatus, error)
 	UpdateDeviceStatus(update DeviceStatusUpdate)
 }
 
@@ -406,7 +407,13 @@ type scopeAssignment struct {
 	recordID   string
 }
 
+type fleetInventoryReference struct {
+	serial     string
+	unassigned bool
+}
+
 type authorizationProjection struct {
+	fleet       []fleetInventoryReference
 	nodes       []models.PropertyTreeNode
 	assignments map[string]scopeAssignment
 	serials     []string
@@ -804,12 +811,14 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	assignments := make(map[string]scopeAssignment, len(tags))
 	serials := make([]string, 0, len(tags))
 	authorizedTags := make([]models.InventoryTag, 0, len(tags))
+	fleet := make([]fleetInventoryReference, 0, len(tags))
 	for _, tag := range tags {
 		norm := normalizeSerial(tag.SerialNumber)
 		if norm == "" {
 			continue
 		}
 		scopeType, scopeID := inventoryScope(tag)
+		fleet = append(fleet, fleetInventoryReference{serial: tag.SerialNumber, unassigned: scopeID == ""})
 		node := nodeIndex[scopeCacheKey(scopeType, scopeID)]
 		if node == nil {
 			// Inventory access alone must never make an otherwise hidden scope
@@ -833,7 +842,8 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
 	now := time.Now()
 	s.storeSharedInventory(authorizedTags, refreshStarted, now)
-	return &authorizationProjection{nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
+	sort.Slice(fleet, func(i, j int) bool { return fleet[i].serial < fleet[j].serial })
+	return &authorizationProjection{fleet: fleet, nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
 
 func (s *propertyService) beginProjectionRefresh(key string) (*projectionGuard, uint64) {

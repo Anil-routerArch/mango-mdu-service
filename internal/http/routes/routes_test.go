@@ -38,7 +38,7 @@ func (d *dummyDashboardService) GetBusiestLocations(context.Context, string, str
 
 type dummyDeviceService struct{}
 
-func (d *dummyDeviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+func (d *dummyDeviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) (*models.PaginatedDevicesResponse, error) {
 	return &models.PaginatedDevicesResponse{}, nil
 }
 
