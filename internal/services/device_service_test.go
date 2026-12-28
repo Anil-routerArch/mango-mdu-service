@@ -183,7 +183,7 @@ func TestDeviceService_GetDevices_Success(t *testing.T) {
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestDeviceService_GetDevices_PreservesHardwareSkuAndPlatformGroup(t *testin
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "valid-jwt", "req-1", "corr-1", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestDeviceService_GetDevices_GatewayGracefulDegradation(t *testing.T) {
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("expected graceful degradation, got error: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestDeviceService_GetDevices_NoSanityWhenConnectedButUnmeasured(t *testing.
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestDeviceService_GetDevices_GatewayUnavailable_NoFakeFirmware(t *testing.T
 	}
 
 	svc := services.NewDeviceService(prov, gw)
-	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false)
+	res, err := svc.GetDevices(context.Background(), "jwt", "req", "corr", 0, 10, false, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1362,5 +1362,61 @@ func TestDeviceService_UpdateDevice_ReadDenialStopsGateway(t *testing.T) {
 	var apiErr models.ApiError
 	if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for missing inventory READ, got %v", err)
+	}
+}
+
+func TestFleetSearchFiltersAuthorizedInventoryBeforePagination(t *testing.T) {
+	inventory := map[string][]models.InventoryTag{
+		"token-a": {
+			{SerialNumber: "53494d000001", Name: "Lobby"},
+			{SerialNumber: "53494d000070", Name: "Hall", Venue: "venue-a"},
+			{SerialNumber: "53494d000170", Name: "Office"},
+		},
+		"token-b": {
+			{SerialNumber: "53494d000270", Name: "Restricted"},
+		},
+	}
+	loads := 0
+	prov := &mockProvClient{
+		getInventoryCountFn: func(_ context.Context, token, _, _ string, _ bool) (int, error) {
+			if token == "denied" {
+				return 0, models.NewApiError(403, "Forbidden", "Inventory denied")
+			}
+			return len(inventory[token]), nil
+		},
+		getInventoryFn: func(_ context.Context, token, _, _ string, _, _ int, _ bool) ([]models.InventoryTag, error) {
+			loads++
+			return inventory[token], nil
+		},
+	}
+	svc := services.NewDeviceService(prov, nil)
+	cases := []struct {
+		token, search, serial string
+		page, count           int
+		unassigned            bool
+	}{
+		{"token-a", "00:70", "53494d000070", 0, 1, false},
+		{"token-a", "70", "53494d000170", 1, 2, false},
+		{"token-a", "53-49", "53494d000001", 0, 3, false},
+		{"token-a", "OFFICE", "53494d000170", 0, 1, false},
+		{"token-a", "70", "53494d000170", 0, 1, true},
+		{"token-b", "70", "53494d000270", 0, 1, false},
+	}
+	for _, tc := range cases {
+		result, err := svc.GetDevices(context.Background(), tc.token, "", "", tc.page, 1, tc.unassigned, tc.search)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.TotalCount != tc.count || result.TotalPages != tc.count || len(result.Devices) != 1 || result.Devices[0].SerialNumber != tc.serial {
+			t.Fatalf("search %q for %s returned %+v", tc.search, tc.token, result)
+		}
+	}
+	if loads != 2 {
+		t.Fatalf("expected one inventory load per caller, got %d", loads)
+	}
+	_, err := svc.GetDevices(context.Background(), "denied", "", "", 0, 1, false, "70")
+	var apiErr models.ApiError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode != 403 {
+		t.Fatalf("expected OWPROV denial, got %v", err)
 	}
 }

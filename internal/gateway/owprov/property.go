@@ -27,6 +27,16 @@ type scopeInventoryReferences struct {
 // partial authorization projection when an OWPROV page fails or the result is
 // observably changing underneath an offset scan.
 func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrID string) ([]models.InventoryTag, error) {
+	return LoadAuthorizedInventory(ctx, c, token, reqID, corrID)
+}
+
+type inventoryPager interface {
+	GetInventory(context.Context, string, string, string, int, int, bool) ([]models.InventoryTag, error)
+	GetInventoryCount(context.Context, string, string, string, bool) (int, error)
+}
+
+// LoadAuthorizedInventory reads all pages using the caller's credentials.
+func LoadAuthorizedInventory(ctx context.Context, c inventoryPager, token, reqID, corrID string) ([]models.InventoryTag, error) {
 	before, err := c.GetInventoryCount(ctx, token, reqID, corrID, false)
 	if err != nil {
 		return nil, err

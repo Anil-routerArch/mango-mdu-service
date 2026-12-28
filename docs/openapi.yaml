@@ -717,6 +717,11 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: search
+          in: query
+          description: Case-insensitive substring matched against the caller's authorized inventory before pagination. Serial and MAC matches ignore colons and hyphens. Names, models, property and venue names, and subscriber email are also searchable. Search inventory is cached per caller for up to 60 seconds.
+          schema:
+            type: string
         - $ref: '#/components/parameters/XRequestIdHeader'
         - $ref: '#/components/parameters/XCorrelationIdHeader'
       responses:

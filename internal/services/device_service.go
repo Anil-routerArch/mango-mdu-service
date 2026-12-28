@@ -22,7 +22,7 @@ import (
 
 // DeviceService defines business operations for managing fleet devices.
 type DeviceService interface {
-	GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error)
+	GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error)
 	GetDevice(ctx context.Context, serial, token, reqID, corrID string) (json.RawMessage, error)
 	UpdateDevice(ctx context.Context, serial string, body []byte, token, reqID, corrID string) (json.RawMessage, error)
 	GetDeviceCommands(ctx context.Context, serial, token, reqID, corrID string, queryParams url.Values) (json.RawMessage, error)
@@ -43,9 +43,10 @@ type DeviceService interface {
 }
 
 type deviceService struct {
-	provClient owprov.Client
-	gwClient   owgw.Client
-	logger     *slog.Logger
+	provClient      owprov.Client
+	gwClient        owgw.Client
+	logger          *slog.Logger
+	searchInventory fleetSearchCache
 }
 
 // NewDeviceService constructs a new DeviceService instance.
@@ -179,14 +180,7 @@ func parseLastContact(v any) *int64 {
 	return nil
 }
 
-// GetDevices orchestrates fetching user-scoped inventory from OWPROV and live telemetry from OWGW.
-func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
-	if pageIndex < 0 {
-		pageIndex = 0
-	}
-	if pageSize <= 0 {
-		pageSize = 10
-	}
+func (s *deviceService) getInventoryPage(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) ([]models.InventoryTag, int, error) {
 	offset := pageIndex * pageSize
 
 	var (
@@ -211,7 +205,7 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 	wg.Wait()
 
 	if tagsErr != nil {
-		return nil, tagsErr
+		return nil, 0, tagsErr
 	}
 
 	if countErr != nil {
@@ -221,14 +215,30 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 		totalCount = offset + len(tags)
 	}
 
-	totalPages := 1
-	if pageSize > 0 && totalCount > 0 {
-		totalPages = int(math.Ceil(float64(totalCount) / float64(pageSize)))
+	return tags, totalCount, nil
+}
+
+// GetDevices orchestrates fetching user-scoped inventory from OWPROV and live telemetry from OWGW.
+func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error) {
+	if pageIndex < 0 {
+		pageIndex = 0
 	}
-	if totalPages < 1 {
-		totalPages = 1
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	var tags []models.InventoryTag
+	var totalCount int
+	var err error
+	if search = strings.TrimSpace(search); search != "" {
+		tags, totalCount, err = s.searchInventoryPage(ctx, token, reqID, corrID, search, pageIndex, pageSize, unassignedOnly)
+	} else {
+		tags, totalCount, err = s.getInventoryPage(ctx, token, reqID, corrID, pageIndex, pageSize, unassignedOnly)
+	}
+	if err != nil {
+		return nil, err
 	}
 
+	totalPages := max(1, int(math.Ceil(float64(totalCount)/float64(pageSize))))
 	if len(tags) == 0 {
 		return &models.PaginatedDevicesResponse{
 			Devices:    []models.DeviceFleetItem{},

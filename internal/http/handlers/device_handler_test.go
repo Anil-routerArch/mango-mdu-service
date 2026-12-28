@@ -16,7 +16,7 @@ import (
 )
 
 type mockDeviceService struct {
-	getDevicesFn             func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error)
+	getDevicesFn             func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error)
 	getDeviceCommandsFn      func(ctx context.Context, serial, token, reqID, corrID string, queryParams url.Values) (json.RawMessage, error)
 	getDeviceHealthChecksFn  func(ctx context.Context, serial, token, reqID, corrID string, queryParams url.Values) (json.RawMessage, error)
 	getDeviceLogsFn          func(ctx context.Context, serial, token, reqID, corrID string, queryParams url.Values) (json.RawMessage, error)
@@ -34,9 +34,9 @@ type mockDeviceService struct {
 	authorizeDeviceCommandFn func(ctx context.Context, serial, action, token, reqID, corrID string) (*models.DeviceCommandAuthResult, error)
 }
 
-func (m *mockDeviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+func (m *mockDeviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error) {
 	if m.getDevicesFn != nil {
-		return m.getDevicesFn(ctx, token, reqID, corrID, pageIndex, pageSize, unassignedOnly)
+		return m.getDevicesFn(ctx, token, reqID, corrID, pageIndex, pageSize, unassignedOnly, search)
 	}
 	return nil, nil
 }
@@ -204,9 +204,12 @@ func TestDeviceHandler_GetDevices_MissingAuth(t *testing.T) {
 
 func TestDeviceHandler_GetDevices_Success(t *testing.T) {
 	svc := &mockDeviceService{
-		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error) {
 			if token != "Bearer my-jwt" {
 				t.Errorf("expected token 'Bearer my-jwt', got %q", token)
+			}
+			if search != "00:70" {
+				t.Errorf("unexpected search %q", search)
 			}
 			if pageIndex != 1 || pageSize != 20 || !unassignedOnly {
 				t.Errorf("unexpected params: pageIndex=%d pageSize=%d unassigned=%v", pageIndex, pageSize, unassignedOnly)
@@ -228,7 +231,7 @@ func TestDeviceHandler_GetDevices_Success(t *testing.T) {
 	}
 
 	app := setupDeviceTestApp(svc)
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/devices?pageIndex=1&pageSize=20&unassignedOnly=true", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/devices?pageIndex=1&pageSize=20&unassignedOnly=true&search=00%3A70", nil)
 	req.Header.Set("Authorization", "Bearer my-jwt")
 	req.Header.Set("X-Request-Id", "req-123")
 
@@ -253,7 +256,7 @@ func TestDeviceHandler_GetDevices_Success(t *testing.T) {
 
 func TestDeviceHandler_GetDevices_ApiError(t *testing.T) {
 	svc := &mockDeviceService{
-		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error) {
 			return nil, models.NewApiError(http.StatusForbidden, "Forbidden", "Scope permission denied")
 		},
 	}
@@ -275,7 +278,7 @@ func TestDeviceHandler_GetDevices_ApiError(t *testing.T) {
 
 func TestDeviceHandler_GetDevices_GenericError(t *testing.T) {
 	svc := &mockDeviceService{
-		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, search string) (*models.PaginatedDevicesResponse, error) {
 			return nil, errors.New("unhandled internal crash")
 		},
 	}
