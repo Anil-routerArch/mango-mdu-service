@@ -199,7 +199,7 @@ func TestDeviceService_GetDevices_Success(t *testing.T) {
 	if d.SerialNumber != "60cf84f22290" {
 		t.Errorf("expected 60cf84f22290, got %s", d.SerialNumber)
 	}
-	if !d.Connected {
+	if d.Connected == nil || !*d.Connected {
 		t.Errorf("expected connected=true")
 	}
 	if d.Sanity == nil || *d.Sanity != 98.5 {
@@ -298,8 +298,8 @@ func TestDeviceService_GetDevices_GatewayGracefulDegradation(t *testing.T) {
 	if len(res.Devices) != 1 {
 		t.Fatalf("expected 1 device from inventory, got %d", len(res.Devices))
 	}
-	if res.Devices[0].Connected {
-		t.Errorf("expected connected=false during degradation, got true")
+	if res.Devices[0].Connected != nil {
+		t.Errorf("expected unknown connectivity during degradation")
 	}
 }
 
@@ -338,7 +338,7 @@ func TestDeviceService_GetDevices_NoSanityWhenConnectedButUnmeasured(t *testing.
 		t.Fatalf("expected 1 device, got %d", len(res.Devices))
 	}
 	d := res.Devices[0]
-	if !d.Connected {
+	if d.Connected == nil || !*d.Connected {
 		t.Errorf("expected connected=true")
 	}
 	if d.Sanity != nil {
@@ -1362,5 +1362,27 @@ func TestDeviceService_UpdateDevice_ReadDenialStopsGateway(t *testing.T) {
 	var apiErr models.ApiError
 	if !errors.As(err, &apiErr) || apiErr.ErrorCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for missing inventory READ, got %v", err)
+	}
+}
+
+func TestFleetConnectivityJSON(t *testing.T) {
+	offline, online := false, true
+	for _, want := range []*bool{nil, &offline, &online} {
+		encoded, err := json.Marshal(models.DeviceFleetItem{Connected: want})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]json.RawMessage
+		if err := json.Unmarshal(encoded, &result); err != nil {
+			t.Fatal(err)
+		}
+		value, present := result["connected"]
+		if want == nil {
+			if present {
+				t.Fatalf("unknown connectivity should be omitted: %s", encoded)
+			}
+		} else if string(value) != fmt.Sprint(*want) {
+			t.Fatalf("expected connected=%t: %s", *want, encoded)
+		}
 	}
 }

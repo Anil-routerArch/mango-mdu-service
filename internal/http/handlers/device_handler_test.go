@@ -203,6 +203,7 @@ func TestDeviceHandler_GetDevices_MissingAuth(t *testing.T) {
 }
 
 func TestDeviceHandler_GetDevices_Success(t *testing.T) {
+	connected := true
 	svc := &mockDeviceService{
 		getDevicesFn: func(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) (*models.PaginatedDevicesResponse, error) {
 			if token != "Bearer my-jwt" {
@@ -219,7 +220,7 @@ func TestDeviceHandler_GetDevices_Success(t *testing.T) {
 					{
 						SerialNumber: "60cf84f22290",
 						Name:         "AP-Lobby",
-						Connected:    true,
+						Connected:    &connected,
 					},
 				},
 				TotalCount: 1,

@@ -46,7 +46,7 @@ func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.
 	}}
 	details := &fleetInventoryDetails{tags: map[string]models.InventoryTag{
 		offline.SerialNumber: offline, firstOnline.SerialNumber: firstOnline,
-		unassigned.SerialNumber: unassigned, other.SerialNumber: other,
+		unassigned.SerialNumber: unassigned, other.SerialNumber: other, unknown.SerialNumber: unknown,
 	}}
 	property := NewPropertyService(prov, gw)
 	fleet := NewDeviceServiceWithAvailability(details, nil, property)
@@ -62,6 +62,8 @@ func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.
 		{"operator", "online", "0030", 0, 1, true},
 		{"operator", "offline", "", 0, 0, true},
 		{"other", "online", "0050", 0, 1, false},
+		{"operator", "unknown", "0040", 0, 1, true},
+		{"other", "unknown", "", 0, 0, false},
 	} {
 		response, err := fleet.GetDevices(context.Background(), tc.token, "", "", tc.page, 1, tc.unassignedOnly, tc.availability)
 		if err != nil {
@@ -74,11 +76,12 @@ func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.
 			t.Fatalf("%+v: expected empty page, got %+v", tc, response.Devices)
 		}
 		if tc.want != "" && (len(response.Devices) != 1 || response.Devices[0].SerialNumber != tc.want ||
-			response.Devices[0].Connected != (tc.availability == "online")) {
+			(response.Devices[0].Connected == nil) != (tc.availability == "unknown") ||
+			(response.Devices[0].Connected != nil && *response.Devices[0].Connected != (tc.availability == "online"))) {
 			t.Fatalf("%+v: unexpected device page: %+v", tc, response.Devices)
 		}
 	}
-	if want := []string{"0020", "0030", "0010", "0030", "0050"}; !slices.Equal(details.requests, want) {
+	if want := []string{"0020", "0030", "0010", "0030", "0050", "0040"}; !slices.Equal(details.requests, want) {
 		t.Fatalf("expected only matching page rows to be hydrated, got %v", details.requests)
 	}
 	if prov.inventoryCalls != 2 || gw.calls != 2 {

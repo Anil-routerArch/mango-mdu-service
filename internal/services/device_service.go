@@ -351,7 +351,7 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 
 		// Gateway live metrics merge
 		if hasGw {
-			item.Connected = liveGw.Connected
+			item.Connected = &liveGw.Connected
 			item.Sanity = liveGw.Sanity
 
 			if liveGw.IPAddress != "" {
@@ -450,8 +450,8 @@ func (s *deviceService) getInventoryPage(ctx context.Context, token, reqID, corr
 }
 
 func (s *deviceService) getAvailabilityPage(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error) {
-	if availability != "online" && availability != "offline" {
-		return nil, 0, nil, models.NewApiError(http.StatusBadRequest, "Bad Request", "availability must be all, online or offline")
+	if availability != "online" && availability != "offline" && availability != "unknown" {
+		return nil, 0, nil, models.NewApiError(http.StatusBadRequest, "Bad Request", "availability must be all, online, offline or unknown")
 	}
 	if s.availability == nil {
 		return nil, 0, nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "Fleet availability is unavailable")
