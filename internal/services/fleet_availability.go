@@ -112,3 +112,25 @@ func (s *propertyService) readFleetPageStatuses(page []fleetInventoryReference, 
 	}
 	return statuses
 }
+
+// InvalidateDeletedFleetDevice discards cached membership after OWPROV
+// confirms deletion. The timestamp also fences refreshes for new callers.
+func (s *propertyService) InvalidateDeletedFleetDevice(serial string) {
+	norm := normalizeSerial(serial)
+	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
+
+	s.inventoryMu.Lock()
+	s.inventoryDeletedAt = time.Now()
+	delete(s.inventory, norm)
+	s.inventoryMu.Unlock()
+
+	for key, projection := range s.projections {
+		for _, ref := range projection.fleet {
+			if normalizeSerial(ref.serial) == norm {
+				s.invalidateProjectionLocked(key)
+				break
+			}
+		}
+	}
+}

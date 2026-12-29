@@ -44,6 +44,7 @@ type DeviceService interface {
 
 type fleetAvailabilityProvider interface {
 	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool, pageIndex, pageSize int) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error)
+	InvalidateDeletedFleetDevice(serial string)
 }
 
 type deviceService struct {
@@ -872,6 +873,10 @@ func (s *deviceService) DeleteDevice(ctx context.Context, serial, token, reqID, 
 			s.logger.Error("failed to delete device from OWPROV inventory", "serial", norm, "error", err)
 		}
 		return err
+	}
+
+	if s.availability != nil {
+		s.availability.InvalidateDeletedFleetDevice(norm)
 	}
 
 	// 2. Best-effort cleanup in OWGW after authoritative inventory deletion has succeeded.

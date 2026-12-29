@@ -45,6 +45,7 @@ type PropertyService interface {
 	GetOverview(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*models.ScopeOverviewResponse, error)
 	GetDevices(ctx context.Context, scopeType, scopeID, token, reqID, corrID string, query models.ScopedDevicesQuery) (*models.ScopedDevicesResponse, error)
 	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool, pageIndex, pageSize int) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error)
+	InvalidateDeletedFleetDevice(serial string)
 	UpdateDeviceStatus(update DeviceStatusUpdate)
 }
 
@@ -190,6 +191,8 @@ type propertyService struct {
 
 	inventoryMu sync.RWMutex
 	inventory   map[string]sharedInventoryEntry
+	// Deletion writes hold projectionMu and inventoryMu. Readers hold either lock.
+	inventoryDeletedAt time.Time
 
 	statusShards []statusCacheShard
 	owgwLimiter  chan struct{}
@@ -413,12 +416,13 @@ type fleetInventoryReference struct {
 }
 
 type authorizationProjection struct {
-	fleet       []fleetInventoryReference
-	nodes       []models.PropertyTreeNode
-	assignments map[string]scopeAssignment
-	serials     []string
-	fetchedAt   time.Time
-	lastUsed    time.Time
+	refreshStartedAt time.Time
+	fleet            []fleetInventoryReference
+	nodes            []models.PropertyTreeNode
+	assignments      map[string]scopeAssignment
+	serials          []string
+	fetchedAt        time.Time
+	lastUsed         time.Time
 }
 
 type projectionGuard struct {
@@ -750,9 +754,12 @@ func evictOldestSharedInventory(entries map[string]sharedInventoryEntry, excess 
 	}
 }
 
-func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, refreshStarted, now time.Time) {
+func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, refreshStarted, now time.Time) bool {
 	s.inventoryMu.Lock()
 	defer s.inventoryMu.Unlock()
+	if refreshStarted.Before(s.inventoryDeletedAt) {
+		return false
+	}
 	for _, tag := range tags {
 		norm := normalizeSerial(tag.SerialNumber)
 		if norm == "" {
@@ -780,6 +787,7 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, refre
 		}
 	}
 	evictOldestSharedInventory(s.inventory, len(s.inventory)-propertyMaxInventoryItems)
+	return true
 }
 
 func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, token, reqID, corrID string) (*authorizationProjection, error) {
@@ -836,9 +844,11 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	}
 	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
 	now := time.Now()
-	s.storeSharedInventory(tags, refreshStarted, now)
+	if !s.storeSharedInventory(tags, refreshStarted, now) {
+		return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "Inventory changed while refreshing authorization; retry the request")
+	}
 	sort.Slice(fleet, func(i, j int) bool { return fleet[i].serial < fleet[j].serial })
-	return &authorizationProjection{fleet: fleet, nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
+	return &authorizationProjection{refreshStartedAt: refreshStarted, fleet: fleet, nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
 
 func (s *propertyService) beginProjectionRefresh(key string) (*projectionGuard, uint64) {
@@ -862,7 +872,7 @@ func (s *propertyService) storeProjection(key string, projection *authorizationP
 	s.projectionMu.Lock()
 	defer s.projectionMu.Unlock()
 	guard := s.projectionGuards[key]
-	if guard != expectedGuard || guard.generation != expectedGeneration {
+	if guard != expectedGuard || guard.generation != expectedGeneration || projection.refreshStartedAt.Before(s.inventoryDeletedAt) {
 		return false
 	}
 	guard.lastUsed = now

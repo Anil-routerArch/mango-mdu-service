@@ -2,9 +2,12 @@ package services
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owgw"
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owprov"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 )
 
@@ -130,5 +133,95 @@ func TestFleetPageTelemetryKeepsFilteredConnectivity(t *testing.T) {
 	)
 	if len(statuses) != 1 || !statuses["0010"].Connected || statuses["0010"].Firmware != "page-firmware" {
 		t.Fatalf("expected telemetry for only the known page row with its filtered connectivity, got %+v", statuses)
+	}
+}
+
+type fleetDeleteInventory struct {
+	owprov.Client
+	delete func() error
+}
+
+func (p fleetDeleteInventory) GetInventoryItem(_ context.Context, serial, _, _, _ string) (*models.InventoryTag, error) {
+	return &models.InventoryTag{SerialNumber: serial}, nil
+}
+
+func (p fleetDeleteInventory) DeleteInventoryItem(context.Context, string, string, string, string) error {
+	return p.delete()
+}
+
+type fleetDeleteGateway struct {
+	owgw.Client
+	delete func() error
+}
+
+func (g fleetDeleteGateway) DeleteDevice(context.Context, string, string, string, string) error {
+	return g.delete()
+}
+
+func TestFleetDeleteInvalidatesAffectedProjectionsBeforeGatewayCleanup(t *testing.T) {
+	ctx := context.Background()
+	survivor := models.InventoryTag{ID: "survivor", SerialNumber: "0010"}
+	deleted := models.InventoryTag{ID: "deleted", SerialNumber: "0020"}
+	prov := &fakePropertyProv{
+		tree: &models.OWProvTreeNode{UUID: "site", Type: "entity", Name: "Site"},
+		inventoryByToken: map[string]map[string][]models.InventoryTag{
+			"owner": {"unassigned": {survivor, deleted}},
+			"peer":  {"unassigned": {deleted}},
+			"other": {"unassigned": {survivor}},
+		},
+	}
+	property := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{
+		{SerialNumber: survivor.SerialNumber, Connected: true},
+		{SerialNumber: deleted.SerialNumber, Connected: true},
+	}}).(*propertyService)
+	denied := models.NewApiError(403, "Forbidden", "deletion denied")
+	var deleteErr error = denied
+	gatewayErr := errors.New("gateway cleanup failed")
+	gatewayCalls := 0
+	var fleet DeviceService
+	readCount := func(token string, want int) {
+		t.Helper()
+		response, err := fleet.GetDevices(ctx, token, "", "", 0, 1, false, "online")
+		if err != nil || response.TotalCount != want {
+			t.Fatalf("%s: expected count %d, got %+v, error %v", token, want, response, err)
+		}
+	}
+	fleet = NewDeviceServiceWithAvailability(fleetDeleteInventory{delete: func() error {
+		if deleteErr == nil {
+			prov.inventoryByToken["owner"]["unassigned"] = []models.InventoryTag{survivor}
+			prov.inventoryByToken["peer"]["unassigned"] = nil
+		}
+		return deleteErr
+	}}, fleetDeleteGateway{delete: func() error {
+		gatewayCalls++
+		readCount("owner", 1)
+		readCount("peer", 0)
+		readCount("other", 1)
+		return gatewayErr
+	}}, property)
+
+	readCount("owner", 2)
+	readCount("peer", 1)
+	readCount("other", 1)
+	if err := fleet.DeleteDevice(ctx, deleted.SerialNumber, "owner", "", ""); !errors.Is(err, denied) {
+		t.Fatalf("expected deletion denial, got %v", err)
+	}
+	readCount("owner", 2)
+	if gatewayCalls != 0 || prov.inventoryCalls != 3 {
+		t.Fatal("denied deletion must leave caches and gateway unchanged")
+	}
+
+	started := time.Now()
+	guard, generation := property.beginProjectionRefresh(principalCacheKey("new-caller"))
+	deleteErr = nil
+	if err := fleet.DeleteDevice(ctx, deleted.SerialNumber, "owner", "", ""); !errors.Is(err, gatewayErr) {
+		t.Fatalf("expected gateway cleanup error, got %v", err)
+	}
+	if gatewayCalls != 1 || prov.inventoryCalls != 5 {
+		t.Fatal("successful inventory deletion should refresh only affected callers")
+	}
+	if property.storeSharedInventory([]models.InventoryTag{deleted}, started, time.Now()) ||
+		property.storeProjection(principalCacheKey("new-caller"), &authorizationProjection{refreshStartedAt: started}, guard, generation) {
+		t.Fatal("a refresh started before deletion must not restore deleted inventory or authorization")
 	}
 }
