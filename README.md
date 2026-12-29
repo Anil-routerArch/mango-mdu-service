@@ -68,6 +68,38 @@ For full details on this multi-mode route and authentication rule, see `docs/pha
 
 ---
 
+## Subsystem logging
+
+Set the startup default with `LOG_LEVEL`. Override individual subsystems with
+`LOG_SUBSYSTEM_LEVELS`, for example `dashboard=debug,property=debug,owgw=warn`.
+Use `LOG_FORMAT=text` or `LOG_FORMAT=json` to configure structured output.
+
+Send an authenticated `POST /api/v1/system` to the MDU instance you want to
+inspect. Use `{"command":"getsubsystemnames"}` to discover tags,
+`{"command":"getloglevels"}` to read effective subsystem levels, and
+`{"command":"getloglevelnames"}` to list supported levels.
+
+```json
+{
+  "command": "setloglevel",
+  "subsystems": [
+    {"tag": "dashboard", "value": "debug"},
+    {"tag": "property", "value": "debug"}
+  ]
+}
+```
+
+Use the exact tags returned by discovery or the special tag `all` for all
+registered subsystems. Updates take effect in the receiving process. A process
+restart reapplies its startup environment. Repeat the command per replica when
+debugging requests that can land on multiple instances.
+
+For dashboard or property requests, start with the relevant subsystem and
+correlate with `server`, `owprov`, or `owgw` using `request_id`. The
+`kafka-events`, `event-hub`, and `event-stream` subsystems cover event
+ingestion, subscription routing, and WebSocket delivery. Event debugging can
+emit records per device message, so restore the prior levels when finished.
+
 ## Local Development (Outside Docker)
 
 ### Prerequisites

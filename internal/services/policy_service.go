@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owprov"
@@ -18,18 +20,25 @@ type PolicyService interface {
 type policyService struct {
 	provClient owprov.Client
 	secClient  owsec.Client
+	logger     *slog.Logger
 }
 
 // NewPolicyService creates a new PolicyService with injected gateway clients.
-func NewPolicyService(provClient owprov.Client, secClient owsec.Client) PolicyService {
+func NewPolicyService(provClient owprov.Client, secClient owsec.Client, loggers ...*slog.Logger) PolicyService {
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
 	return &policyService{
 		provClient: provClient,
 		secClient:  secClient,
+		logger:     logger,
 	}
 }
 
 // GetPolicyOverview orchestrates data retrieval across OWPROV and OWSEC to produce the policy overview.
 func (s *policyService) GetPolicyOverview(ctx context.Context, policyID, token, reqID, corrID string) (*models.PolicyOverviewResponse, error) {
+	started := time.Now()
 	// 1. Validate UUID syntax
 	if _, err := uuid.Parse(policyID); err != nil {
 		return nil, models.NewApiError(http.StatusBadRequest, "Bad Request", "Invalid policy ID format: must be a valid UUID")
@@ -58,6 +67,8 @@ func (s *policyService) GetPolicyOverview(ctx context.Context, policyID, token, 
 	}
 
 	if len(roles) == 0 {
+		s.logger.DebugContext(ctx, "no roles matched policy",
+			"request_id", reqID, "correlation_id", corrID)
 		return &models.PolicyOverviewResponse{
 			Policy:                 meta,
 			TotalUsers:             0,
@@ -167,6 +178,10 @@ func (s *policyService) GetPolicyOverview(ctx context.Context, policyID, token, 
 		usersWithPolicy = append(usersWithPolicy, *userSummaries[uid])
 	}
 
+	s.logger.DebugContext(ctx, "policy overview assembled",
+		"role_count", len(roles), "matched_user_count", len(usersWithPolicy),
+		"scope_assignment_count", totalScopedAssignments, "latency_ms", time.Since(started).Milliseconds(),
+		"request_id", reqID, "correlation_id", corrID)
 	return &models.PolicyOverviewResponse{
 		Policy:                 meta,
 		TotalUsers:             len(usersWithPolicy),

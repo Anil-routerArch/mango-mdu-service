@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -44,14 +45,36 @@ type dashboardOperationalProvider interface {
 
 type dashboardService struct {
 	provider dashboardOperationalProvider
+	logger   *slog.Logger
 }
 
-func NewDashboardService(property PropertyService) (DashboardService, error) {
+func NewDashboardService(property PropertyService, loggers ...*slog.Logger) (DashboardService, error) {
 	provider, ok := property.(dashboardOperationalProvider)
 	if !ok {
 		return nil, fmt.Errorf("property service does not provide dashboard operational snapshots")
 	}
-	return &dashboardService{provider: provider}, nil
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
+	return &dashboardService{provider: provider, logger: logger}, nil
+}
+
+func (s *dashboardService) loadSnapshot(ctx context.Context, operation, scopeType, scopeID, token, reqID, corrID string) (*dashboardOperationalSnapshot, error) {
+	started := time.Now()
+	snapshot, err := s.provider.getDashboardOperationalSnapshot(ctx, scopeType, scopeID, token, reqID, corrID)
+	if err != nil {
+		s.logger.DebugContext(ctx, "dashboard snapshot unavailable",
+			"operation", operation, "scope_type", scopeType, "latency_ms", time.Since(started).Milliseconds(),
+			"request_id", reqID, "correlation_id", corrID)
+		return nil, err
+	}
+	s.logger.DebugContext(ctx, "dashboard snapshot loaded",
+		"operation", operation, "scope_type", scopeType, "data_state", snapshot.state,
+		"inventory_count", len(snapshot.inventory), "status_count", len(snapshot.statuses),
+		"status_issue_count", len(snapshot.statusErrors), "latency_ms", time.Since(started).Milliseconds(),
+		"request_id", reqID, "correlation_id", corrID)
+	return snapshot, nil
 }
 
 // getFreshAuthorizationProjection is intentionally stricter than the Property
@@ -70,10 +93,14 @@ func (s *propertyService) getFreshAuthorizationProjection(ctx context.Context, t
 		cached.lastUsed = now
 		if now.Sub(cached.fetchedAt) < propertyCacheTTL {
 			s.projectionMu.Unlock()
+			s.logger.DebugContext(ctx, "authorization projection cache hit",
+				"consumer", "dashboard", "request_id", reqID, "correlation_id", corrID)
 			return cached, nil
 		}
 	}
 	s.projectionMu.Unlock()
+	s.logger.DebugContext(ctx, "dashboard waiting for a fresh authorization projection",
+		"request_id", reqID, "correlation_id", corrID)
 
 	resultCh := s.projectionSF.DoChan(key, func() (any, error) {
 		return s.refreshProjection(ctx, key, token, reqID, corrID)
@@ -122,6 +149,8 @@ func (s *propertyService) getDashboardOperationalSnapshot(ctx context.Context, s
 		}
 		_, serialMap, err := dashboardProjectionScope(projection, scopeType, scopeID)
 		if err != nil {
+			s.logger.DebugContext(ctx, "dashboard scope absent from authorization projection",
+				"scope_type", scopeType, "request_id", reqID, "correlation_id", corrID)
 			return nil, err
 		}
 
@@ -133,6 +162,8 @@ func (s *propertyService) getDashboardOperationalSnapshot(ctx context.Context, s
 		}
 		if err != nil {
 			if attempt == 0 {
+				s.logger.DebugContext(ctx, "dashboard retrying after inventory cache miss",
+					"scope_type", scopeType, "request_id", reqID, "correlation_id", corrID)
 				s.invalidateProjection(token)
 				continue
 			}
@@ -541,7 +572,7 @@ func paginateDashboardSlice[T any](items []T, offset, limit int) ([]T, int, *int
 }
 
 func (s *dashboardService) GetBusiestLocations(ctx context.Context, token, reqID, corrID string, query models.DashboardBusiestLocationsQuery) (*models.DashboardBusiestLocationPage, error) {
-	snapshot, err := s.provider.getDashboardOperationalSnapshot(ctx, query.ScopeType, query.ScopeID, token, reqID, corrID)
+	snapshot, err := s.loadSnapshot(ctx, "busiest_locations", query.ScopeType, query.ScopeID, token, reqID, corrID)
 	if err != nil {
 		return nil, err
 	}
@@ -575,7 +606,7 @@ func (s *dashboardService) GetBusiestLocations(ctx context.Context, token, reqID
 }
 
 func (s *dashboardService) GetCertificates(ctx context.Context, token, reqID, corrID string, query models.DashboardCertificateQuery) (*models.DashboardCertificatePage, error) {
-	snapshot, err := s.provider.getDashboardOperationalSnapshot(ctx, query.ScopeType, query.ScopeID, token, reqID, corrID)
+	snapshot, err := s.loadSnapshot(ctx, "certificates", query.ScopeType, query.ScopeID, token, reqID, corrID)
 	if err != nil {
 		return nil, err
 	}
@@ -596,7 +627,7 @@ func (s *dashboardService) GetCertificates(ctx context.Context, token, reqID, co
 }
 
 func (s *dashboardService) GetSummary(ctx context.Context, token, reqID, corrID string, query models.DashboardSummaryQuery) (*models.DashboardSummaryResponse, error) {
-	snapshot, err := s.provider.getDashboardOperationalSnapshot(ctx, query.ScopeType, query.ScopeID, token, reqID, corrID)
+	snapshot, err := s.loadSnapshot(ctx, "summary", query.ScopeType, query.ScopeID, token, reqID, corrID)
 	if err != nil {
 		return nil, err
 	}

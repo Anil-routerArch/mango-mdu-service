@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/httptrace"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -150,7 +151,7 @@ func (c *client) GetUsers(ctx context.Context, token, reqID, corrID string) ([]m
 
 		c.setHeaders(req, apiKey, token, reqID, corrID)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetUsers")
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("downstream OWSEC request failed",

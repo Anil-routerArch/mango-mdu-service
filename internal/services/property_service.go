@@ -320,6 +320,7 @@ func (s *propertyService) getStatuses(ctx context.Context, serials []string, tok
 		return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_UNAVAILABLE", Retryable: true}}, nil
 	}
 
+	started := time.Now()
 	batchCount := (len(serials) + propertyStatusBatchSize - 1) / propertyStatusBatchSize
 	workerCount := min(propertyOWGWConcurrency, batchCount)
 	jobs := make(chan []string)
@@ -378,6 +379,9 @@ enqueueLoop:
 	close(jobs)
 	wg.Wait()
 	if authorizationErr != nil {
+		s.logger.DebugContext(ctx, "gateway status batches denied",
+			"batch_count", batchCount, "requested_count", len(serials),
+			"request_id", reqID, "correlation_id", corrID)
 		return nil, nil, authorizationErr
 	}
 	if ctx.Err() != nil {
@@ -386,6 +390,10 @@ enqueueLoop:
 	if len(statuses) < len(serials) && len(errorsOut) == 0 {
 		errorsOut = append(errorsOut, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
 	}
+	s.logger.DebugContext(ctx, "gateway status batches completed",
+		"batch_count", batchCount, "worker_count", workerCount, "requested_count", len(serials),
+		"status_count", len(statuses), "issue_count", len(errorsOut), "latency_ms", time.Since(started).Milliseconds(),
+		"request_id", reqID, "correlation_id", corrID)
 	return statuses, errorsOut, nil
 }
 
@@ -604,7 +612,6 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 	effectiveAt, sourceAt, trusted := normalizeDeviceEventTime(update, ingestedAt)
 	shard := s.statusShard(norm)
 	shard.mu.Lock()
-	defer shard.mu.Unlock()
 	entry := shard.entries[norm]
 	if entry.status.SerialNumber == "" {
 		entry.status.SerialNumber = update.SerialNumber
@@ -660,12 +667,14 @@ func (s *propertyService) UpdateDeviceStatus(update DeviceStatusUpdate) {
 		entry.associationsAtTrusted = trusted
 		changed = true
 	}
-	if !changed {
-		return
+	if changed {
+		entry.lastUsed = ingestedAt
+		shard.entries[norm] = entry
+		s.trimStatusShardLocked(shard, ingestedAt)
 	}
-	entry.lastUsed = ingestedAt
-	shard.entries[norm] = entry
-	s.trimStatusShardLocked(shard, ingestedAt)
+	shard.mu.Unlock()
+	s.logger.Debug("device event evaluated for status cache",
+		"event_type", update.EventType, "serial", norm, "applied", changed, "trusted_timestamp", trusted)
 }
 
 func scopeCacheKey(scopeType, id string) string {
@@ -790,10 +799,14 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 
 	tree, err := s.getTree(ctx, token, reqID, corrID)
 	if err != nil {
+		s.logger.DebugContext(ctx, "authorization projection could not load the property tree",
+			"request_id", reqID, "correlation_id", corrID)
 		return nil, err
 	}
 	tags, err := s.provClient.GetAuthorizedInventory(ctx, token, reqID, corrID)
 	if err != nil {
+		s.logger.DebugContext(ctx, "authorization projection could not load authorized inventory",
+			"request_id", reqID, "correlation_id", corrID)
 		return nil, err
 	}
 
@@ -817,6 +830,8 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 			continue
 		}
 		if _, duplicate := assignments[norm]; duplicate {
+			s.logger.DebugContext(ctx, "authorization projection rejected duplicate inventory serials",
+				"request_id", reqID, "correlation_id", corrID)
 			return nil, models.NewApiError(502, "Bad Gateway", "OWPROV returned duplicate authorized inventory serial numbers")
 		}
 		assignment := scopeMetadata[scopeCacheKey(scopeType, scopeID)]
@@ -833,6 +848,9 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
 	now := time.Now()
 	s.storeSharedInventory(authorizedTags, refreshStarted, now)
+	s.logger.DebugContext(ctx, "authorization projection fetched",
+		"scope_count", len(nodeIndex), "inventory_count", len(tags), "assigned_count", len(authorizedTags),
+		"latency_ms", now.Sub(refreshStarted).Milliseconds(), "request_id", reqID, "correlation_id", corrID)
 	return &authorizationProjection{nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
 
@@ -901,11 +919,15 @@ func (s *propertyService) refreshProjection(ctx context.Context, key, token, req
 	projection, err := s.fetchAuthorizationProjection(ctx, token, reqID, corrID)
 	if err != nil {
 		if isExplicitAuthorizationDenial(err) {
+			s.logger.DebugContext(ctx, "invalidating authorization projection after downstream denial",
+				"request_id", reqID, "correlation_id", corrID)
 			s.invalidateProjectionKey(key)
 		}
 		return nil, err
 	}
 	if !s.storeProjection(key, projection, guard, generation) {
+		s.logger.DebugContext(ctx, "discarding refreshed projection after authorization changed",
+			"request_id", reqID, "correlation_id", corrID)
 		return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "authorization changed while refreshing the Property projection")
 	}
 	return projection, nil
@@ -929,10 +951,14 @@ func (s *propertyService) getAuthorizationProjection(ctx context.Context, token,
 		age := now.Sub(cached.fetchedAt)
 		if age < propertyCacheTTL {
 			s.projectionMu.Unlock()
+			s.logger.DebugContext(ctx, "authorization projection cache hit",
+				"consumer", "property", "age_ms", age.Milliseconds(), "request_id", reqID, "correlation_id", corrID)
 			return cached, "complete", nil
 		}
 		if age < propertyMaxStaleAge {
 			s.projectionMu.Unlock()
+			s.logger.DebugContext(ctx, "serving cached authorization projection during refresh",
+				"age_ms", age.Milliseconds(), "request_id", reqID, "correlation_id", corrID)
 			tokenClone, reqClone, corrClone := strings.Clone(token), strings.Clone(reqID), strings.Clone(corrID)
 			_ = s.projectionSF.DoChan(key, func() (any, error) {
 				return s.refreshProjection(context.Background(), key, tokenClone, reqClone, corrClone)
@@ -941,6 +967,8 @@ func (s *propertyService) getAuthorizationProjection(ctx context.Context, token,
 		}
 	}
 	s.projectionMu.Unlock()
+	s.logger.DebugContext(ctx, "property waiting for an authorization projection",
+		"request_id", reqID, "correlation_id", corrID)
 
 	resultCh := s.projectionSF.DoChan(key, func() (any, error) {
 		return s.refreshProjection(ctx, key, token, reqID, corrID)
@@ -1259,6 +1287,10 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 func (s *propertyService) getSharedStatusesWithAuthorization(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time, error) {
 	now := time.Now()
 	statuses, missing, stale, negativeCached, asOf := s.readStatusCache(serials, now)
+	s.logger.DebugContext(ctx, "status cache checked",
+		"requested_count", len(serials), "cached_count", len(statuses), "missing_count", len(missing),
+		"stale", stale, "negative_cache_hit", negativeCached, "strict_authorization", strictAuthorization,
+		"request_id", reqID, "correlation_id", corrID)
 	if len(missing) == 0 {
 		if negativeCached {
 			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf, nil
@@ -1382,6 +1414,10 @@ enqueueRefreshJobs:
 	if !refreshedAt.IsZero() {
 		asOf = refreshedAt
 	}
+	s.logger.DebugContext(ctx, "status cache refresh completed",
+		"batch_count", len(jobs), "status_count", len(statuses), "missing_count", len(stillMissing),
+		"stale", staleAfter, "issue_count", len(errs), "latency_ms", time.Since(now).Milliseconds(),
+		"request_id", reqID, "correlation_id", corrID)
 	return statuses, errs, staleAfter, asOf, nil
 }
 

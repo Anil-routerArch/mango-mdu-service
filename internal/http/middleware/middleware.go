@@ -21,7 +21,13 @@ func RegisterPublicCORS(app *fiber.App) {
 
 // RegisterRequestLog registers the correlation and structured request logger middleware.
 func RegisterRequestLog(app *fiber.App, logger *slog.Logger) {
-	app.Use(requestlog.RequestLogger(logger))
+	app.Use(requestlog.RequestLogger(logger), func(c fiber.Ctx) error {
+		// The shared middleware resolves the ID for the response and access log.
+		// Make the same ID available to handlers and downstream requests.
+		const requestIDHeader = "X-Request-Id"
+		c.Request().Header.Set(requestIDHeader, c.GetRespHeader(requestIDHeader))
+		return c.Next()
+	})
 }
 
 // ServiceAuth manages public and private authentication middleware state.

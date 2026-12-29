@@ -94,6 +94,8 @@ func (w *wsWriter) Write(msg string) error {
 // HandleWebSocket handles GET /api/v1/ws and /ws (matching OpenWiFi production pattern).
 // Upgrades connection without upfront HTTP auth headers, then requires first-frame authentication ("token:<token>").
 func (h *DeviceEventsHandler) HandleWebSocket(c fiber.Ctx) error {
+	requestID := strings.Clone(c.Get("X-Request-Id"))
+	correlationID := strings.Clone(c.Get("X-Correlation-Id"))
 	wsServer := websocket.Server{
 		Handshake: func(cfg *websocket.Config, req *http.Request) error {
 			// Accept cross-origin WebSocket connections matching public CORS policy
@@ -101,7 +103,7 @@ func (h *DeviceEventsHandler) HandleWebSocket(c fiber.Ctx) error {
 		},
 		Handler: websocket.Handler(func(ws *websocket.Conn) {
 			defer ws.Close()
-			h.ServeWebSocket(ws, c.Get("X-Request-Id"), c.Get("X-Correlation-Id"))
+			h.ServeWebSocket(ws, requestID, correlationID)
 		}),
 	}
 
@@ -115,6 +117,7 @@ func (h *DeviceEventsHandler) HandleWebSocket(c fiber.Ctx) error {
 func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sessionLog := h.logger.With("request_id", reqID, "correlation_id", corrID)
 
 	writer := newWSWriter(ws, h.WriteTimeout())
 
@@ -122,13 +125,13 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	var authFrame string
 	if err := websocket.Message.Receive(ws, &authFrame); err != nil {
-		h.logger.Debug("websocket closed before authentication", "error", err)
+		sessionLog.Debug("websocket closed before authentication", "error", err)
 		return
 	}
 
 	tokens := strings.SplitN(authFrame, ":", 2)
 	if len(tokens) != 2 || strings.TrimSpace(tokens[0]) != "token" || strings.TrimSpace(tokens[1]) == "" {
-		h.logger.Warn("invalid websocket auth frame format")
+		sessionLog.Warn("invalid websocket auth frame format")
 		_ = writer.Write(`{"error":"Invalid token format. Closing connection."}`)
 		return
 	}
@@ -143,7 +146,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 		err := h.tokenValidator.ValidateToken(valCtx, rawToken)
 		valCancel()
 		if err != nil {
-			h.logger.Warn("websocket token validation failed with owsec", "error", err)
+			sessionLog.Warn("websocket token validation failed with owsec", "error", err)
 			_ = writer.Write(`{"error":"Invalid token. Closing connection."}`)
 			return
 		}
@@ -154,7 +157,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 	allowedSerials, err := h.hub.AuthorizeUser(authCtx, rawToken, reqID, corrID)
 	authCancel()
 	if err != nil {
-		h.logger.Warn("websocket inventory authorization failed with owprov", "error", err)
+		sessionLog.Warn("websocket inventory authorization failed with owprov", "error", err)
 		_ = writer.Write(`{"error":"Failed to authorize inventory. Closing connection."}`)
 		return
 	}
@@ -171,7 +174,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 		h.hub.UnregisterSession(session.ID)
 	}()
 
-	h.logger.Info("websocket client authenticated successfully",
+	sessionLog.Info("websocket client authenticated successfully",
 		"sessionId", session.ID,
 		"allowedSerialsCount", len(allowedSerials),
 	)
@@ -184,7 +187,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 		"subscribedCount": session.SubscribedCount(),
 	})
 	if err := writer.Write(string(welcomeMsg)); err != nil {
-		h.logger.Warn("failed to send websocket welcome message", "sessionId", session.ID, "error", err)
+		sessionLog.Warn("failed to send websocket welcome message", "sessionId", session.ID, "error", err)
 		return
 	}
 
@@ -209,7 +212,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 				if h.tokenValidator != nil {
 					if err := h.tokenValidator.ValidateToken(refreshCtx, rawToken); err != nil {
 						refreshCancel()
-						h.logger.Warn("websocket session token expired or revoked", "sessionId", session.ID, "error", err)
+						sessionLog.Warn("websocket session token expired or revoked", "sessionId", session.ID, "error", err)
 						_ = writer.Write(`{"type":"error","error":"Session token expired or revoked. Terminating stream.","code":4401}`)
 						session.Close()
 						_ = ws.Close()
@@ -218,7 +221,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 				}
 				if err := h.hub.RefreshSessionAuthorization(refreshCtx, session.ID, reqID, corrID); err != nil {
 					refreshCancel()
-					h.logger.Warn("websocket session authorization refresh failed", "sessionId", session.ID, "error", err)
+					sessionLog.Warn("websocket session authorization refresh failed", "sessionId", session.ID, "error", err)
 					_ = writer.Write(`{"type":"error","error":"Access revoked or session terminated.","code":4403}`)
 					session.Close()
 					_ = ws.Close()
@@ -227,7 +230,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 				refreshCancel()
 			case <-ticker.C:
 				if err := writer.Write(`{"ping":true}`); err != nil {
-					h.logger.Warn("websocket ping write failed or timed out", "sessionId", session.ID, "error", err)
+					sessionLog.Warn("websocket ping write failed or timed out", "sessionId", session.ID, "error", err)
 					session.Close()
 					_ = ws.Close()
 					return
@@ -237,7 +240,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 					return
 				}
 				if err := writer.Write(string(msg)); err != nil {
-					h.logger.Warn("websocket event write failed or timed out", "sessionId", session.ID, "error", err)
+					sessionLog.Warn("websocket event write failed or timed out", "sessionId", session.ID, "error", err)
 					session.Close()
 					_ = ws.Close()
 					return
@@ -268,7 +271,7 @@ func (h *DeviceEventsHandler) ServeWebSocket(ws *websocket.Conn, reqID, corrID s
 				"subscribedCount": granted,
 			})
 			if err := writer.Write(string(ack)); err != nil {
-				h.logger.Warn("websocket subscription ack write failed or timed out", "sessionId", session.ID, "error", err)
+				sessionLog.Warn("websocket subscription ack write failed or timed out", "sessionId", session.ID, "error", err)
 				session.Close()
 				_ = ws.Close()
 				break

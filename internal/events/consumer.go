@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/routerarchitects/ra-common-mods/kafka"
 )
@@ -153,13 +152,14 @@ func (kc *KafkaEventConsumer) Stop() error {
 
 // ProcessMessage parses a raw Kafka message and broadcasts the resulting event to the hub.
 func (kc *KafkaEventConsumer) ProcessMessage(topic string, key, value []byte) error {
-	return kc.processMessage(topic, key, value, time.Time{})
+	return kc.processMessage(context.Background(), kafka.Message{Topic: topic, Key: key, Value: value})
 }
 
-func (kc *KafkaEventConsumer) processMessage(topic string, key, value []byte, producedAt time.Time) error {
-	event, err := ParseKafkaMessageAt(topic, key, value, producedAt)
+func (kc *KafkaEventConsumer) processMessage(ctx context.Context, msg kafka.Message) error {
+	event, err := ParseKafkaMessageAt(msg.Topic, msg.Key, msg.Value, msg.Timestamp)
 	if err != nil {
-		kc.logger.Debug("skipping unparseable kafka message", "topic", topic, "error", err)
+		kc.logger.DebugContext(ctx, "skipping unparseable kafka message",
+			"topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "error", err)
 		return err
 	}
 
@@ -170,8 +170,10 @@ func (kc *KafkaEventConsumer) processMessage(topic string, key, value []byte, pr
 	for _, cb := range cbs {
 		cb(event)
 	}
-	kc.logger.Debug("processed kafka device event",
-		"topic", topic,
+	kc.logger.DebugContext(ctx, "processed kafka device event",
+		"topic", msg.Topic,
+		"partition", msg.Partition,
+		"offset", msg.Offset,
 		"serial", event.SerialNumber,
 		"type", event.Type,
 		"deliveredToClients", delivered,
@@ -184,6 +186,6 @@ func (kc *KafkaEventConsumer) handleKafkaMessage(ctx context.Context, msg *kafka
 	if msg == nil {
 		return nil
 	}
-	_ = kc.processMessage(msg.Topic, msg.Key, msg.Value, msg.Timestamp)
+	_ = kc.processMessage(ctx, *msg)
 	return nil
 }

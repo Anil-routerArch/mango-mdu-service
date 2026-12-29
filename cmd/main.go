@@ -34,6 +34,7 @@ func main() {
 	if rootLog == nil {
 		panic("logger initialization returned nil logger")
 	}
+	rootLog = logger.Subsystem("main")
 	rootLog.InfoContext(ctx, "structured logger successfully initialized")
 
 	// 4. Construct the application wiring and dependencies
