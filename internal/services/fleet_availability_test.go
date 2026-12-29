@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 )
@@ -109,5 +110,25 @@ func TestFleetAvailabilityRefreshesWhenSelectedInventoryIsMissingOrChanged(t *te
 	prov.inventory = nil
 	if response := read(); response.TotalCount != 0 || len(response.Devices) != 0 || prov.inventoryCalls != 3 {
 		t.Fatalf("expected refreshed authorization to exclude the changed device, got %+v", response)
+	}
+}
+
+func TestFleetPageTelemetryKeepsFilteredConnectivity(t *testing.T) {
+	property := NewPropertyService(&fakePropertyProv{}, &fakePropertyGW{}).(*propertyService)
+	now := time.Now()
+	property.mergeOWGWStatuses(map[string]models.GatewayDeviceStatus{
+		"0010": {SerialNumber: "0010", Connected: false, Firmware: "page-firmware"},
+		"0020": {SerialNumber: "0020", Connected: true, Firmware: "other-firmware"},
+		"0030": {SerialNumber: "0030", Connected: true},
+	}, now, now)
+
+	// The selected device disconnected and the unknown device became online
+	// after filtering, but the response must still represent the selected page.
+	statuses := property.readFleetPageStatuses(
+		[]fleetInventoryReference{{serial: "0010"}, {serial: "0030"}},
+		map[string]bool{"0010": true, "0020": true},
+	)
+	if len(statuses) != 1 || !statuses["0010"].Connected || statuses["0010"].Firmware != "page-firmware" {
+		t.Fatalf("expected telemetry for only the known page row with its filtered connectivity, got %+v", statuses)
 	}
 }

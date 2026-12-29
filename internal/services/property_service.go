@@ -1067,7 +1067,18 @@ func propertyStatusForRead(entry sharedStatusEntry, now time.Time) models.Gatewa
 }
 
 func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[string]models.GatewayDeviceStatus, []string, bool, bool, time.Time) {
-	statuses := make(map[string]models.GatewayDeviceStatus, len(serials))
+	return readStatusCacheValues(s, serials, now, fullCachedStatus)
+}
+
+func fullCachedStatus(entry sharedStatusEntry, now time.Time) models.GatewayDeviceStatus {
+	return propertyStatusForRead(entry, now)
+}
+
+func readStatusCacheValues[T any](s *propertyService, serials []string, now time.Time, value func(sharedStatusEntry, time.Time) T) (map[string]T, []string, bool, bool, time.Time) {
+	var statuses map[string]T
+	if value != nil {
+		statuses = make(map[string]T, len(serials))
+	}
 	missing := make([]string, 0)
 	stale := false
 	negativeCached := false
@@ -1092,7 +1103,9 @@ func (s *propertyService) readStatusCache(serials []string, now time.Time) (map[
 			negativeFresh := exists && !entry.missingAt.IsZero() && now.Sub(entry.missingAt) < propertyNegativeStatusTTL
 			connectivityAt := entry.connectedAt
 			if exists && entry.known && !connectivityAt.IsZero() && now.Sub(connectivityAt) < propertyMaxStaleAge {
-				statuses[norm] = propertyStatusForRead(entry, now)
+				if value != nil {
+					statuses[norm] = value(entry, now)
+				}
 				if asOf.IsZero() || connectivityAt.Before(asOf) {
 					asOf = connectivityAt
 				}
@@ -1263,8 +1276,12 @@ func (s *propertyService) getSharedStatuses(ctx context.Context, serials []strin
 }
 
 func (s *propertyService) getSharedStatusesWithAuthorization(ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool) (map[string]models.GatewayDeviceStatus, []models.DataQualityError, bool, time.Time, error) {
+	return getSharedStatusValues(s, ctx, serials, token, reqID, corrID, strictAuthorization, fullCachedStatus)
+}
+
+func getSharedStatusValues[T any](s *propertyService, ctx context.Context, serials []string, token, reqID, corrID string, strictAuthorization bool, value func(sharedStatusEntry, time.Time) T) (map[string]T, []models.DataQualityError, bool, time.Time, error) {
 	now := time.Now()
-	statuses, missing, stale, negativeCached, asOf := s.readStatusCache(serials, now)
+	statuses, missing, stale, negativeCached, asOf := readStatusCacheValues(s, serials, now, value)
 	if len(missing) == 0 {
 		if negativeCached {
 			return statuses, []models.DataQualityError{{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true}}, stale, asOf, nil
@@ -1326,7 +1343,7 @@ func (s *propertyService) getSharedStatusesWithAuthorization(ctx context.Context
 					// A preceding singleflight invocation may have completed between
 					// this request's initial cache read and entry into the callback.
 					// Recheck so late equivalent callers do not repeat the OWGW batch.
-					_, stillMissing, _, _, _ := s.readStatusCache(job.missing, time.Now())
+					_, stillMissing, _, _, _ := readStatusCacheValues[T](s, job.missing, time.Now(), nil)
 					if len(stillMissing) == 0 {
 						return []models.DataQualityError(nil), nil
 					}
@@ -1381,7 +1398,7 @@ enqueueRefreshJobs:
 	if authorizationErr != nil {
 		return nil, nil, false, time.Time{}, authorizationErr
 	}
-	statuses, stillMissing, staleAfter, negativeAfter, refreshedAt := s.readStatusCache(serials, time.Now())
+	statuses, stillMissing, staleAfter, negativeAfter, refreshedAt := readStatusCacheValues(s, serials, time.Now(), value)
 	if (len(stillMissing) > 0 || negativeAfter) && len(errs) == 0 {
 		errs = append(errs, models.DataQualityError{Source: "owgw", Code: "STATUS_RESPONSE_INCOMPLETE", Retryable: true})
 	}

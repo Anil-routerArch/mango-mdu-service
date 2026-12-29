@@ -28,7 +28,8 @@ func (s *propertyService) GetFleetAvailability(ctx context.Context, token, reqID
 			}
 		}
 
-		statuses, statusErrors, _, _, err := s.getSharedStatusesWithAuthorization(ctx, serials, token, reqID, corrID, true)
+		connectivity, statusErrors, _, _, err := getSharedStatusValues(s, ctx, serials, token, reqID, corrID, true,
+			func(entry sharedStatusEntry, _ time.Time) bool { return entry.status.Connected })
 		if err != nil {
 			s.invalidateProjection(token)
 			return nil, 0, nil, err
@@ -48,7 +49,10 @@ func (s *propertyService) GetFleetAvailability(ctx context.Context, token, reqID
 			if unassignedOnly && (ref.entity != "" || ref.venue != "") {
 				continue
 			}
-			if mapAvailability(ref.serial, statuses) == availability {
+			connected, known := connectivity[normalizeSerial(ref.serial)]
+			matches := !known && availability == "unknown" ||
+				known && ((connected && availability == "online") || (!connected && availability == "offline"))
+			if matches {
 				if total/pageSize == pageIndex {
 					page = append(page, ref)
 				}
@@ -65,7 +69,7 @@ func (s *propertyService) GetFleetAvailability(ctx context.Context, token, reqID
 		}
 		s.projectionMu.Unlock()
 		if ok && current {
-			return tags, total, statuses, nil
+			return tags, total, s.readFleetPageStatuses(page, connectivity), nil
 		}
 	}
 	return nil, 0, nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "Authorized fleet inventory changed; retry the request")
@@ -88,4 +92,23 @@ func (s *propertyService) materializeFleetPage(page []fleetInventoryReference) (
 		tags = append(tags, entry.tag)
 	}
 	return tags, true
+}
+
+// Use the connectivity snapshot that determined page membership, even when
+// the cache receives a connection event between filtering and reading metrics.
+func (s *propertyService) readFleetPageStatuses(page []fleetInventoryReference, connectivity map[string]bool) map[string]models.GatewayDeviceStatus {
+	serials := make([]string, 0, len(page))
+	for _, ref := range page {
+		if _, known := connectivity[normalizeSerial(ref.serial)]; known {
+			serials = append(serials, ref.serial)
+		}
+	}
+	statuses, _, _, _, _ := s.readStatusCache(serials, time.Now())
+	for _, serial := range serials {
+		norm := normalizeSerial(serial)
+		status := statuses[norm]
+		status.Connected = connectivity[norm]
+		statuses[norm] = status
+	}
+	return statuses
 }
