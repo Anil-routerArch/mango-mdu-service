@@ -719,7 +719,7 @@ paths:
             default: false
         - name: availability
           in: query
-          description: Filter the authorized inventory by gateway connection status before pagination. Unknown selects devices without a known gateway status.
+          description: Filter the authorized inventory by gateway connection status before pagination. Unknown selects devices without a known gateway status. Filtered results use the caller’s authorized inventory projection, refreshed after 60 seconds.
           schema:
             type: string
             enum: [all, online, offline, unknown]

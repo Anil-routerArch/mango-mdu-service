@@ -2,28 +2,10 @@ package services
 
 import (
 	"context"
-	"slices"
-	"sync"
 	"testing"
 
-	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owprov"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 )
-
-type fleetInventoryDetails struct {
-	owprov.Client
-	mu       sync.Mutex
-	requests []string
-	tags     map[string]models.InventoryTag
-}
-
-func (p *fleetInventoryDetails) GetInventoryItem(_ context.Context, serial, _, _, _ string) (*models.InventoryTag, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.requests = append(p.requests, serial)
-	tag := p.tags[serial]
-	return &tag, nil
-}
 
 func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.T) {
 	offline := models.InventoryTag{ID: "first", SerialNumber: "0010", Entity: "site"}
@@ -44,12 +26,8 @@ func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.
 		{SerialNumber: unassigned.SerialNumber, Connected: true},
 		{SerialNumber: other.SerialNumber, Connected: true},
 	}}
-	details := &fleetInventoryDetails{tags: map[string]models.InventoryTag{
-		offline.SerialNumber: offline, firstOnline.SerialNumber: firstOnline,
-		unassigned.SerialNumber: unassigned, other.SerialNumber: other, unknown.SerialNumber: unknown,
-	}}
 	property := NewPropertyService(prov, gw)
-	fleet := NewDeviceServiceWithAvailability(details, nil, property)
+	fleet := NewDeviceServiceWithAvailability(nil, nil, property)
 
 	for _, tc := range []struct {
 		token, availability, want string
@@ -81,10 +59,55 @@ func TestFleetAvailabilityFiltersAuthorizedInventoryBeforePagination(t *testing.
 			t.Fatalf("%+v: unexpected device page: %+v", tc, response.Devices)
 		}
 	}
-	if want := []string{"0020", "0030", "0010", "0030", "0050", "0040"}; !slices.Equal(details.requests, want) {
-		t.Fatalf("expected only matching page rows to be hydrated, got %v", details.requests)
-	}
 	if prov.inventoryCalls != 2 || gw.calls != 2 {
 		t.Fatalf("expected cache reuse across pages, got %d inventory and %d status calls", prov.inventoryCalls, gw.calls)
+	}
+}
+
+func TestFleetAvailabilityRefreshesWhenSelectedInventoryIsMissingOrChanged(t *testing.T) {
+	tag := models.InventoryTag{
+		ID: "original", SerialNumber: "0010", Entity: "site", Subscriber: "subscriber",
+		ExtendedInfo: &models.InventoryExtendedInfo{
+			Entity:     &models.ExtendedEntity{ID: "site", Name: "Site"},
+			Subscriber: &models.ExtendedSubscriber{ID: "subscriber", Email: "subscriber@example.com"},
+		},
+	}
+	prov := &fakePropertyProv{
+		tree:      &models.OWProvTreeNode{UUID: "site", Type: "entity", Name: "Site"},
+		inventory: map[string][]models.InventoryTag{"entity:site": {tag}},
+	}
+	property := NewPropertyService(prov, &fakePropertyGW{statuses: []models.GatewayDeviceStatus{
+		{SerialNumber: tag.SerialNumber, Connected: true},
+	}}).(*propertyService)
+	fleet := NewDeviceServiceWithAvailability(nil, nil, property)
+	read := func() *models.PaginatedDevicesResponse {
+		t.Helper()
+		response, err := fleet.GetDevices(context.Background(), "operator", "", "", 0, 10, false, "online")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	response := read()
+	if len(response.Devices) != 1 || response.Devices[0].SubscriberEmail != "subscriber@example.com" {
+		t.Fatalf("expected authorized cached subscriber details, got %+v", response.Devices)
+	}
+
+	property.inventoryMu.Lock()
+	delete(property.inventory, tag.SerialNumber)
+	property.inventoryMu.Unlock()
+	if response := read(); response.TotalCount != 1 || prov.inventoryCalls != 2 {
+		t.Fatalf("expected one refresh on eviction, got count=%d refreshes=%d", response.TotalCount, prov.inventoryCalls)
+	}
+
+	property.inventoryMu.Lock()
+	entry := property.inventory[tag.SerialNumber]
+	entry.recordID = "replacement"
+	entry.tag.Name = "unrelated device"
+	property.inventory[tag.SerialNumber] = entry
+	property.inventoryMu.Unlock()
+	prov.inventory = nil
+	if response := read(); response.TotalCount != 0 || len(response.Devices) != 0 || prov.inventoryCalls != 3 {
+		t.Fatalf("expected refreshed authorization to exclude the changed device, got %+v", response)
 	}
 }

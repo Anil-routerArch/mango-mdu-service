@@ -44,7 +44,7 @@ type PropertyService interface {
 	GetPortfolio(ctx context.Context, token, reqID, corrID string) (*models.PropertyPortfolioResponse, error)
 	GetOverview(ctx context.Context, scopeType, scopeID, token, reqID, corrID string) (*models.ScopeOverviewResponse, error)
 	GetDevices(ctx context.Context, scopeType, scopeID, token, reqID, corrID string, query models.ScopedDevicesQuery) (*models.ScopedDevicesResponse, error)
-	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool) ([]string, map[string]models.GatewayDeviceStatus, error)
+	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool, pageIndex, pageSize int) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error)
 	UpdateDeviceStatus(update DeviceStatusUpdate)
 }
 
@@ -408,8 +408,8 @@ type scopeAssignment struct {
 }
 
 type fleetInventoryReference struct {
-	serial     string
-	unassigned bool
+	serial, scopeKey, recordID string
+	entity, venue, subscriber  string
 }
 
 type authorizationProjection struct {
@@ -717,14 +717,6 @@ func inventoryScope(tag models.InventoryTag) (scopeType, scopeID string) {
 	return "", ""
 }
 
-func minimalSharedInventoryTag(tag models.InventoryTag) models.InventoryTag {
-	// Extended information can contain scope names from a newer assignment than
-	// a caller's cached authorization projection. Scope identity and display
-	// names are reconstructed from that projection when building the response.
-	tag.ExtendedInfo = nil
-	return tag
-}
-
 func inventoryRecordID(tag models.InventoryTag, normalizedSerial string) string {
 	if id := strings.TrimSpace(tag.ID); id != "" {
 		return id
@@ -774,7 +766,7 @@ func (s *propertyService) storeSharedInventory(tags []models.InventoryTag, refre
 		}
 		scopeType, scopeID := inventoryScope(tag)
 		s.inventory[norm] = sharedInventoryEntry{
-			tag:              minimalSharedInventoryTag(tag),
+			tag:              tag,
 			scopeKey:         scopeCacheKey(scopeType, scopeID),
 			recordID:         inventoryRecordID(tag, norm),
 			refreshStartedAt: refreshStarted,
@@ -810,7 +802,7 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 	indexProjectionNodes(nodes, "", "", nodeIndex, scopeMetadata)
 	assignments := make(map[string]scopeAssignment, len(tags))
 	serials := make([]string, 0, len(tags))
-	authorizedTags := make([]models.InventoryTag, 0, len(tags))
+	seenFleet := make(map[string]struct{}, len(tags))
 	fleet := make([]fleetInventoryReference, 0, len(tags))
 	for _, tag := range tags {
 		norm := normalizeSerial(tag.SerialNumber)
@@ -818,15 +810,19 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 			continue
 		}
 		scopeType, scopeID := inventoryScope(tag)
-		fleet = append(fleet, fleetInventoryReference{serial: tag.SerialNumber, unassigned: scopeID == ""})
+		if _, duplicate := seenFleet[norm]; duplicate {
+			return nil, models.NewApiError(502, "Bad Gateway", "OWPROV returned duplicate authorized inventory serial numbers")
+		}
+		seenFleet[norm] = struct{}{}
+		fleet = append(fleet, fleetInventoryReference{
+			serial: tag.SerialNumber, scopeKey: scopeCacheKey(scopeType, scopeID), recordID: inventoryRecordID(tag, norm),
+			entity: tag.Entity, venue: tag.Venue, subscriber: tag.Subscriber,
+		})
 		node := nodeIndex[scopeCacheKey(scopeType, scopeID)]
 		if node == nil {
 			// Inventory access alone must never make an otherwise hidden scope
 			// visible in the Property workspace.
 			continue
-		}
-		if _, duplicate := assignments[norm]; duplicate {
-			return nil, models.NewApiError(502, "Bad Gateway", "OWPROV returned duplicate authorized inventory serial numbers")
 		}
 		assignment := scopeMetadata[scopeCacheKey(scopeType, scopeID)]
 		assignment.recordID = inventoryRecordID(tag, norm)
@@ -837,11 +833,10 @@ func (s *propertyService) fetchAuthorizationProjection(ctx context.Context, toke
 		}
 		node.DeviceNames[norm] = tag.Name
 		serials = append(serials, tag.SerialNumber)
-		authorizedTags = append(authorizedTags, tag)
 	}
 	sort.Slice(serials, func(i, j int) bool { return normalizeSerial(serials[i]) < normalizeSerial(serials[j]) })
 	now := time.Now()
-	s.storeSharedInventory(authorizedTags, refreshStarted, now)
+	s.storeSharedInventory(tags, refreshStarted, now)
 	sort.Slice(fleet, func(i, j int) bool { return fleet[i].serial < fleet[j].serial })
 	return &authorizationProjection{fleet: fleet, nodes: nodes, assignments: assignments, serials: serials, fetchedAt: now, lastUsed: now}, nil
 }
@@ -879,7 +874,7 @@ func (s *propertyService) storeProjection(key string, projection *authorizationP
 	}
 	projectionItems := 0
 	for _, cached := range s.projections {
-		projectionItems += len(cached.assignments)
+		projectionItems += max(len(cached.assignments), len(cached.fleet))
 	}
 	for len(s.projections) > propertyMaxPrincipals || projectionItems > propertyMaxProjectionItems {
 		oldestKey := ""
@@ -895,7 +890,8 @@ func (s *propertyService) storeProjection(key string, projection *authorizationP
 		if oldestKey == "" {
 			break
 		}
-		projectionItems -= len(s.projections[oldestKey].assignments)
+		evicted := s.projections[oldestKey]
+		projectionItems -= max(len(evicted.assignments), len(evicted.fleet))
 		delete(s.projections, oldestKey)
 	}
 	for guardKey, candidate := range s.projectionGuards {
@@ -1405,6 +1401,11 @@ func (s *propertyService) invalidateProjectionKey(key string) {
 		return
 	}
 	s.projectionMu.Lock()
+	defer s.projectionMu.Unlock()
+	s.invalidateProjectionLocked(key)
+}
+
+func (s *propertyService) invalidateProjectionLocked(key string) {
 	delete(s.projections, key)
 	guard := s.projectionGuards[key]
 	if guard == nil {
@@ -1413,7 +1414,6 @@ func (s *propertyService) invalidateProjectionKey(key string) {
 	}
 	guard.generation++
 	guard.lastUsed = time.Now()
-	s.projectionMu.Unlock()
 }
 
 func (s *propertyService) invalidateProjection(token string) {

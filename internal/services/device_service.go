@@ -15,8 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owgw"
 	"github.com/routerarchitects/mango-mdu-service/internal/gateway/owprov"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
@@ -45,7 +43,7 @@ type DeviceService interface {
 }
 
 type fleetAvailabilityProvider interface {
-	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool) ([]string, map[string]models.GatewayDeviceStatus, error)
+	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool, pageIndex, pageSize int) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error)
 }
 
 type deviceService struct {
@@ -456,39 +454,7 @@ func (s *deviceService) getAvailabilityPage(ctx context.Context, token, reqID, c
 	if s.availability == nil {
 		return nil, 0, nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "Fleet availability is unavailable")
 	}
-	serials, statuses, err := s.availability.GetFleetAvailability(ctx, token, reqID, corrID, availability, unassignedOnly)
-	if err != nil {
-		return nil, 0, nil, err
-	}
-	total := len(serials)
-	if total == 0 || pageIndex > (total-1)/pageSize {
-		return nil, total, statuses, nil
-	}
-	start := pageIndex * pageSize
-	page := serials[start : start+min(pageSize, total-start)]
-	tags := make([]models.InventoryTag, len(page))
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(propertyOWGWConcurrency)
-	for index, serial := range page {
-		group.Go(func() error {
-			tag, err := s.provClient.GetInventoryItem(groupCtx, serial, token, reqID, corrID)
-			if err != nil {
-				return err
-			}
-			if tag == nil || normalizeSerial(tag.SerialNumber) != normalizeSerial(serial) {
-				return models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned an unexpected fleet inventory record")
-			}
-			if _, scope := inventoryScope(*tag); unassignedOnly && scope != "" {
-				return models.NewApiError(http.StatusConflict, "Conflict", "Device assignment changed; retry the request")
-			}
-			tags[index] = *tag
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, 0, nil, err
-	}
-	return tags, total, statuses, nil
+	return s.availability.GetFleetAvailability(ctx, token, reqID, corrID, availability, unassignedOnly, pageIndex, pageSize)
 }
 
 // verifyDeviceAccess enforces strict multi-tenant RBAC by verifying via OWPROV that
