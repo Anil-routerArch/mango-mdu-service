@@ -147,11 +147,12 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 			}
 			return "", "", fmt.Errorf("owprov not found in discovery")
 		},
-		InternalName: instanceInternalName,
-		Timeout:      60 * time.Second,
-		ApplyTimeout: 120 * time.Second,
-		TLSConfig:    tlsConfig,
-		Logger:       rootLog,
+		ProjectionReadConcurrency: cfg.Property.OWPROVReadConcurrency,
+		InternalName:              instanceInternalName,
+		Timeout:                   60 * time.Second,
+		ApplyTimeout:              120 * time.Second,
+		TLSConfig:                 tlsConfig,
+		Logger:                    rootLog,
 	})
 
 	owsecClient := owsec.NewClient(owsec.Config{

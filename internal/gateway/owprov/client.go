@@ -49,6 +49,7 @@ type client struct {
 	httpClient       *http.Client
 	applyHTTPClient  *http.Client
 	logger           *slog.Logger
+	projectionReads  chan struct{}
 }
 
 // Config holds configuration for creating an OWPROV client.
@@ -59,9 +60,10 @@ type Config struct {
 	Timeout          time.Duration
 	// ApplyTimeout must cover OWPROV configuration compilation plus its
 	// downstream OWGW command timeout.
-	ApplyTimeout time.Duration
-	TLSConfig    *tls.Config
-	Logger       *slog.Logger
+	ApplyTimeout              time.Duration
+	ProjectionReadConcurrency int
+	TLSConfig                 *tls.Config
+	Logger                    *slog.Logger
 }
 
 // NewClient creates a new OWPROV client instance.
@@ -85,7 +87,12 @@ func NewClient(cfg Config) *client {
 		logger = slog.Default()
 	}
 
+	projectionConcurrency := cfg.ProjectionReadConcurrency
+	if projectionConcurrency <= 0 {
+		projectionConcurrency = 16
+	}
 	return &client{
+		projectionReads:  make(chan struct{}, projectionConcurrency),
 		instanceResolver: cfg.InstanceResolver,
 		internalName:     cfg.InternalName,
 		httpClient: &http.Client{
