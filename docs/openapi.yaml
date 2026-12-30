@@ -717,6 +717,13 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: availability
+          in: query
+          description: Filter the authorized inventory by gateway connection status before pagination. Unknown selects devices without a known gateway status. Filtered results use the caller’s authorized inventory projection, refreshed after 60 seconds.
+          schema:
+            type: string
+            enum: [all, online, offline, unknown]
+            default: all
         - $ref: '#/components/parameters/XRequestIdHeader'
         - $ref: '#/components/parameters/XCorrelationIdHeader'
       responses:
@@ -726,6 +733,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaginatedDevicesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
@@ -2663,7 +2672,6 @@ components:
         - model
         - deviceGroup
         - deviceType
-        - connected
         - ipAddress
         - hasRADIUSSessions
         - hasGPS
@@ -2691,6 +2699,7 @@ components:
           type: string
         connected:
           type: boolean
+          description: Gateway connection status. Omitted when no status record is available.
         sanity:
           type: number
           format: double

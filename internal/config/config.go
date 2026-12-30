@@ -48,7 +48,8 @@ type AuthConfig struct {
 }
 
 type PropertyConfig struct {
-	StatusCacheShards int `env:"PROPERTY_STATUS_CACHE_SHARDS" envDefault:"64"`
+	StatusCacheShards     int `env:"PROPERTY_STATUS_CACHE_SHARDS" envDefault:"64"`
+	OWPROVReadConcurrency int `env:"PROPERTY_OWPROV_READ_CONCURRENCY" envDefault:"16"`
 }
 
 type LoggerConfig struct {
@@ -79,6 +80,9 @@ func Load() (*Config, error) {
 	}
 	if c.Property.StatusCacheShards < 1 || c.Property.StatusCacheShards > 1024 {
 		return nil, fmt.Errorf("PROPERTY_STATUS_CACHE_SHARDS must be between 1 and 1024, got %d", c.Property.StatusCacheShards)
+	}
+	if c.Property.OWPROVReadConcurrency < 1 {
+		return nil, fmt.Errorf("PROPERTY_OWPROV_READ_CONCURRENCY must be positive, got %d", c.Property.OWPROVReadConcurrency)
 	}
 	return &c, nil
 }

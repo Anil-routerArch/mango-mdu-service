@@ -147,11 +147,12 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 			}
 			return "", "", fmt.Errorf("owprov not found in discovery")
 		},
-		InternalName: instanceInternalName,
-		Timeout:      60 * time.Second,
-		ApplyTimeout: 120 * time.Second,
-		TLSConfig:    tlsConfig,
-		Logger:       logger.Subsystem("owprov"),
+		ProjectionReadConcurrency: cfg.Property.OWPROVReadConcurrency,
+		InternalName:              instanceInternalName,
+		Timeout:                   60 * time.Second,
+		ApplyTimeout:              120 * time.Second,
+		TLSConfig:                 tlsConfig,
+		Logger:                    logger.Subsystem("owprov"),
 	})
 
 	owsecClient := owsec.NewClient(owsec.Config{
@@ -187,9 +188,6 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 	policyHandler := handlers.NewPolicyHandler(policyService, policyLog)
 
 	deviceLog := logger.Subsystem("device")
-	deviceService := services.NewDeviceService(owprovClient, owgwClient, deviceLog)
-	deviceHandler := handlers.NewDeviceHandler(deviceService, deviceLog)
-
 	propertyLog := logger.Subsystem("property")
 	propertyService := services.NewPropertyServiceWithConfig(
 		owprovClient,
@@ -197,6 +195,8 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		services.PropertyServiceConfig{StatusCacheShards: cfg.Property.StatusCacheShards},
 		propertyLog,
 	)
+	deviceService := services.NewDeviceServiceWithAvailability(owprovClient, owgwClient, propertyService, deviceLog)
+	deviceHandler := handlers.NewDeviceHandler(deviceService, deviceLog)
 	propertyHandler := handlers.NewPropertyHandler(propertyService, propertyLog)
 	dashboardLog := logger.Subsystem("dashboard")
 	dashboardService, err := services.NewDashboardService(propertyService, dashboardLog)
