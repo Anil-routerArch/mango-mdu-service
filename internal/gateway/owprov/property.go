@@ -22,12 +22,33 @@ type scopeInventoryReferences struct {
 	Devices []string `json:"devices"`
 }
 
+// withProjectionRead holds a shared slot until the caller has consumed and
+// closed the downstream response. Ordinary inventory reads bypass this limit.
+func withProjectionRead[T any](ctx context.Context, c *client, read func() (T, error)) (T, error) {
+	var zero T
+	select {
+	case c.projectionReads <- struct{}{}:
+		defer func() { <-c.projectionReads }()
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return read()
+}
+
 // GetAuthorizedInventory retrieves the caller's complete, RBAC-filtered
 // inventory. Counts are reconciled around pagination so MDU never publishes a
 // partial authorization projection when an OWPROV page fails or the result is
 // observably changing underneath an offset scan.
 func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrID string) ([]models.InventoryTag, error) {
-	before, err := c.GetInventoryCount(ctx, token, reqID, corrID, false)
+	getCount := func() (int, error) {
+		return withProjectionRead(ctx, c, func() (int, error) {
+			return c.GetInventoryCount(ctx, token, reqID, corrID, false)
+		})
+	}
+	before, err := getCount()
 	if err != nil {
 		return nil, err
 	}
@@ -38,19 +59,25 @@ func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrI
 	pageCount := (before + pageSize - 1) / pageSize
 	pages := make([][]models.InventoryTag, pageCount)
 	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(propertyInventoryPageConcurrency)
-	for pageIndex := 0; pageIndex < pageCount; pageIndex++ {
-		pageIndex := pageIndex
+	workers := min(propertyInventoryPageConcurrency, pageCount)
+	for worker := range workers {
 		group.Go(func() error {
-			offset := pageIndex * pageSize
-			page, err := c.GetInventory(groupCtx, token, reqID, corrID, pageSize, offset, false)
-			if err != nil {
-				return err
+			for pageIndex := worker; pageIndex < pageCount; pageIndex += workers {
+				if err := groupCtx.Err(); err != nil {
+					return err
+				}
+				offset := pageIndex * pageSize
+				page, err := withProjectionRead(groupCtx, c, func() ([]models.InventoryTag, error) {
+					return c.GetInventory(groupCtx, token, reqID, corrID, pageSize, offset, false)
+				})
+				if err != nil {
+					return err
+				}
+				if len(page) == 0 {
+					return models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned an incomplete authorized inventory page")
+				}
+				pages[pageIndex] = page
 			}
-			if len(page) == 0 {
-				return models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV returned an incomplete authorized inventory page")
-			}
-			pages[pageIndex] = page
 			return nil
 		})
 	}
@@ -77,7 +104,7 @@ func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrI
 		}
 	}
 
-	after, err := c.GetInventoryCount(ctx, token, reqID, corrID, false)
+	after, err := getCount()
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +116,12 @@ func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrI
 
 // GetPropertyTree retrieves the caller's authorization-filtered OWPROV tree.
 func (c *client) GetPropertyTree(ctx context.Context, token, reqID, corrID string) (*models.OWProvTreeNode, error) {
+	return withProjectionRead(ctx, c, func() (*models.OWProvTreeNode, error) {
+		return c.getPropertyTree(ctx, token, reqID, corrID)
+	})
+}
+
+func (c *client) getPropertyTree(ctx context.Context, token, reqID, corrID string) (*models.OWProvTreeNode, error) {
 	baseURL, key, err := c.resolveTarget()
 	if err != nil {
 		return nil, err

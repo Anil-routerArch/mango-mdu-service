@@ -75,7 +75,7 @@ func (h *DeviceHandler) GetDevices(c fiber.Ctx) error {
 		unassignedOnly = u == "true" || u == "1"
 	}
 
-	resp, err := h.svc.GetDevices(c.Context(), token, reqID, corrID, pageIndex, pageSize, unassignedOnly)
+	resp, err := h.svc.GetDevices(c.Context(), token, reqID, corrID, pageIndex, pageSize, unassignedOnly, c.Query("availability"))
 	if err != nil {
 		var apiErr models.ApiError
 		if errors.As(err, &apiErr) {

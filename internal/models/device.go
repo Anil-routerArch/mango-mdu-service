@@ -118,7 +118,7 @@ type DeviceFleetItem struct {
 	Model                 string   `json:"model"`
 	DeviceGroup           string   `json:"deviceGroup"`
 	DeviceType            string   `json:"deviceType"`
-	Connected             bool     `json:"connected"`
+	Connected             *bool    `json:"connected,omitempty"`
 	Sanity                *float64 `json:"sanity,omitempty"`
 	IPAddress             string   `json:"ipAddress"`
 	MacAddress            string   `json:"macAddress,omitempty"`

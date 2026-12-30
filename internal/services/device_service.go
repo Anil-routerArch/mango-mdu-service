@@ -22,7 +22,7 @@ import (
 
 // DeviceService defines business operations for managing fleet devices.
 type DeviceService interface {
-	GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error)
+	GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) (*models.PaginatedDevicesResponse, error)
 	GetDevice(ctx context.Context, serial, token, reqID, corrID string) (json.RawMessage, error)
 	UpdateDevice(ctx context.Context, serial string, body []byte, token, reqID, corrID string) (json.RawMessage, error)
 	GetDeviceCommands(ctx context.Context, serial, token, reqID, corrID string, queryParams url.Values) (json.RawMessage, error)
@@ -42,14 +42,25 @@ type DeviceService interface {
 	DeleteBlacklistDevice(ctx context.Context, serial, token, reqID, corrID string) error
 }
 
+type fleetAvailabilityProvider interface {
+	GetFleetAvailability(ctx context.Context, token, reqID, corrID, availability string, unassignedOnly bool, pageIndex, pageSize int) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error)
+	InvalidateDeletedFleetDevice(serial string)
+}
+
 type deviceService struct {
-	provClient owprov.Client
-	gwClient   owgw.Client
-	logger     *slog.Logger
+	availability fleetAvailabilityProvider
+	provClient   owprov.Client
+	gwClient     owgw.Client
+	logger       *slog.Logger
 }
 
 // NewDeviceService constructs a new DeviceService instance.
 func NewDeviceService(provClient owprov.Client, gwClient owgw.Client, logger ...*slog.Logger) DeviceService {
+	return NewDeviceServiceWithAvailability(provClient, gwClient, nil, logger...)
+}
+
+// NewDeviceServiceWithAvailability shares the existing fleet status provider.
+func NewDeviceServiceWithAvailability(provClient owprov.Client, gwClient owgw.Client, availability fleetAvailabilityProvider, logger ...*slog.Logger) DeviceService {
 	var l *slog.Logger
 	if len(logger) > 0 && logger[0] != nil {
 		l = logger[0]
@@ -57,9 +68,10 @@ func NewDeviceService(provClient owprov.Client, gwClient owgw.Client, logger ...
 		l = slog.Default()
 	}
 	return &deviceService{
-		provClient: provClient,
-		gwClient:   gwClient,
-		logger:     l,
+		availability: availability,
+		provClient:   provClient,
+		gwClient:     gwClient,
+		logger:       l,
 	}
 }
 
@@ -180,45 +192,24 @@ func parseLastContact(v any) *int64 {
 }
 
 // GetDevices orchestrates fetching user-scoped inventory from OWPROV and live telemetry from OWGW.
-func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) (*models.PaginatedDevicesResponse, error) {
+func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) (*models.PaginatedDevicesResponse, error) {
 	if pageIndex < 0 {
 		pageIndex = 0
 	}
 	if pageSize <= 0 {
 		pageSize = 10
 	}
-	offset := pageIndex * pageSize
-
-	var (
-		tags       []models.InventoryTag
-		totalCount int
-		tagsErr    error
-		countErr   error
-		wg         sync.WaitGroup
-	)
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		tags, tagsErr = s.provClient.GetInventory(ctx, token, reqID, corrID, pageSize, offset, unassignedOnly)
-	}()
-
-	go func() {
-		defer wg.Done()
-		totalCount, countErr = s.provClient.GetInventoryCount(ctx, token, reqID, corrID, unassignedOnly)
-	}()
-
-	wg.Wait()
-
-	if tagsErr != nil {
-		return nil, tagsErr
+	var tags []models.InventoryTag
+	var totalCount int
+	var gwMap map[string]models.GatewayDeviceStatus
+	var err error
+	if availability == "" || availability == "all" {
+		tags, totalCount, err = s.getInventoryPage(ctx, token, reqID, corrID, pageIndex, pageSize, unassignedOnly)
+	} else {
+		tags, totalCount, gwMap, err = s.getAvailabilityPage(ctx, token, reqID, corrID, pageIndex, pageSize, unassignedOnly, availability)
 	}
-
-	if countErr != nil {
-		if s.logger != nil {
-			s.logger.Warn("failed to fetch total inventory count, defaulting to active page count", "error", countErr)
-		}
-		totalCount = offset + len(tags)
+	if err != nil {
+		return nil, err
 	}
 
 	totalPages := 1
@@ -239,27 +230,30 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 		}, nil
 	}
 
-	// Collect unique normalized serial numbers
-	serials := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		if strings.TrimSpace(tag.SerialNumber) != "" {
-			serials = append(serials, tag.SerialNumber)
+	if gwMap == nil {
+		// Collect unique normalized serial numbers
+		serials := make([]string, 0, len(tags))
+		for _, tag := range tags {
+			if strings.TrimSpace(tag.SerialNumber) != "" {
+				serials = append(serials, tag.SerialNumber)
+			}
 		}
-	}
 
-	// Concurrently query OWGW for live status of only these scoped serials
-	var gwStatuses []models.GatewayDeviceStatus
-	if len(serials) > 0 && s.gwClient != nil {
-		var gwErr error
-		gwStatuses, gwErr = s.gwClient.GetDevicesStatus(ctx, serials, token, reqID, corrID)
-		if gwErr != nil && s.logger != nil {
-			s.logger.Warn("failed to fetch live gateway statuses, continuing with inventory data", "error", gwErr)
+		// Concurrently query OWGW for live status of only these scoped serials
+		var gwStatuses []models.GatewayDeviceStatus
+		if len(serials) > 0 && s.gwClient != nil {
+			var gwErr error
+			gwStatuses, gwErr = s.gwClient.GetDevicesStatus(ctx, serials, token, reqID, corrID)
+			if gwErr != nil && s.logger != nil {
+				s.logger.Warn("failed to fetch live gateway statuses, continuing with inventory data", "error", gwErr)
+			}
 		}
-	}
 
-	gwMap := make(map[string]models.GatewayDeviceStatus, len(gwStatuses))
-	for _, st := range gwStatuses {
-		gwMap[normalizeSerial(st.SerialNumber)] = st
+		gwMap = make(map[string]models.GatewayDeviceStatus, len(gwStatuses))
+		for _, st := range gwStatuses {
+			gwMap[normalizeSerial(st.SerialNumber)] = st
+		}
+
 	}
 
 	now := time.Now().Unix()
@@ -356,7 +350,7 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 
 		// Gateway live metrics merge
 		if hasGw {
-			item.Connected = liveGw.Connected
+			item.Connected = &liveGw.Connected
 			item.Sanity = liveGw.Sanity
 
 			if liveGw.IPAddress != "" {
@@ -414,6 +408,54 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 		PageSize:   pageSize,
 		TotalPages: totalPages,
 	}, nil
+}
+
+func (s *deviceService) getInventoryPage(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool) ([]models.InventoryTag, int, error) {
+	offset := pageIndex * pageSize
+
+	var (
+		tags       []models.InventoryTag
+		totalCount int
+		tagsErr    error
+		countErr   error
+		wg         sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tags, tagsErr = s.provClient.GetInventory(ctx, token, reqID, corrID, pageSize, offset, unassignedOnly)
+	}()
+
+	go func() {
+		defer wg.Done()
+		totalCount, countErr = s.provClient.GetInventoryCount(ctx, token, reqID, corrID, unassignedOnly)
+	}()
+
+	wg.Wait()
+
+	if tagsErr != nil {
+		return nil, 0, tagsErr
+	}
+
+	if countErr != nil {
+		if s.logger != nil {
+			s.logger.Warn("failed to fetch total inventory count, defaulting to active page count", "error", countErr)
+		}
+		totalCount = offset + len(tags)
+	}
+
+	return tags, totalCount, nil
+}
+
+func (s *deviceService) getAvailabilityPage(ctx context.Context, token, reqID, corrID string, pageIndex, pageSize int, unassignedOnly bool, availability string) ([]models.InventoryTag, int, map[string]models.GatewayDeviceStatus, error) {
+	if availability != "online" && availability != "offline" && availability != "unknown" {
+		return nil, 0, nil, models.NewApiError(http.StatusBadRequest, "Bad Request", "availability must be all, online, offline or unknown")
+	}
+	if s.availability == nil {
+		return nil, 0, nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "Fleet availability is unavailable")
+	}
+	return s.availability.GetFleetAvailability(ctx, token, reqID, corrID, availability, unassignedOnly, pageIndex, pageSize)
 }
 
 // verifyDeviceAccess enforces strict multi-tenant RBAC by verifying via OWPROV that
@@ -831,6 +873,10 @@ func (s *deviceService) DeleteDevice(ctx context.Context, serial, token, reqID, 
 			s.logger.Error("failed to delete device from OWPROV inventory", "serial", norm, "error", err)
 		}
 		return err
+	}
+
+	if s.availability != nil {
+		s.availability.InvalidateDeletedFleetDevice(norm)
 	}
 
 	// 2. Best-effort cleanup in OWGW after authoritative inventory deletion has succeeded.
