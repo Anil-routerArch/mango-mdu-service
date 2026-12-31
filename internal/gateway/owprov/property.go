@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/httptrace"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 	"golang.org/x/sync/errgroup"
@@ -57,6 +58,9 @@ func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrI
 	}
 
 	pageCount := (before + pageSize - 1) / pageSize
+	c.logger.DebugContext(ctx, "loading authorized inventory pages",
+		"expected_count", before, "page_count", pageCount, "page_size", pageSize,
+		"request_id", reqID, "correlation_id", corrID)
 	pages := make([][]models.InventoryTag, pageCount)
 	group, groupCtx := errgroup.WithContext(ctx)
 	workers := min(propertyInventoryPageConcurrency, pageCount)
@@ -109,8 +113,13 @@ func (c *client) GetAuthorizedInventory(ctx context.Context, token, reqID, corrI
 		return nil, err
 	}
 	if before != after || len(all) != after {
+		c.logger.DebugContext(ctx, "authorized inventory changed during pagination",
+			"initial_count", before, "final_count", after, "received_count", len(all),
+			"request_id", reqID, "correlation_id", corrID)
 		return nil, models.NewApiError(http.StatusConflict, "Conflict", "authorized OWPROV inventory changed during pagination; retry the request")
 	}
+	c.logger.DebugContext(ctx, "authorized inventory pagination completed",
+		"page_count", pageCount, "received_count", len(all), "request_id", reqID, "correlation_id", corrID)
 	return all, nil
 }
 
@@ -133,7 +142,7 @@ func (c *client) getPropertyTree(ctx context.Context, token, reqID, corrID strin
 	}
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetPropertyTree")
 	if err != nil {
 		return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "downstream OWPROV service unreachable")
 	}
@@ -172,7 +181,7 @@ func (c *client) GetInventoryForScope(ctx context.Context, entityID, venueID, to
 		return nil, apperror.Wrap(apperror.CodeInternal, "failed to create scope inventory reference request", err)
 	}
 	c.setHeaders(req, key, token, reqID, corrID)
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventoryForScope")
 	if err != nil {
 		return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "downstream OWPROV service unreachable")
 	}
@@ -221,7 +230,7 @@ func (c *client) GetInventoryForScope(ctx context.Context, entityID, venueID, to
 			return nil, apperror.Wrap(apperror.CodeInternal, "failed to create scoped inventory request", err)
 		}
 		c.setHeaders(req, key, token, reqID, corrID)
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventoryForScope")
 		if err != nil {
 			return nil, models.NewApiError(http.StatusServiceUnavailable, "Service Unavailable", "downstream OWPROV service unreachable")
 		}

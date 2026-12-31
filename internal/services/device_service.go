@@ -199,6 +199,7 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 	if pageSize <= 0 {
 		pageSize = 10
 	}
+	started := time.Now()
 	var tags []models.InventoryTag
 	var totalCount int
 	var gwMap map[string]models.GatewayDeviceStatus
@@ -221,6 +222,9 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 	}
 
 	if len(tags) == 0 {
+		s.logger.DebugContext(ctx, "device inventory page empty",
+			"page_index", pageIndex, "page_size", pageSize, "total_count", totalCount,
+			"request_id", reqID, "correlation_id", corrID)
 		return &models.PaginatedDevicesResponse{
 			Devices:    []models.DeviceFleetItem{},
 			TotalCount: totalCount,
@@ -253,7 +257,14 @@ func (s *deviceService) GetDevices(ctx context.Context, token, reqID, corrID str
 		for _, st := range gwStatuses {
 			gwMap[normalizeSerial(st.SerialNumber)] = st
 		}
+	}
 
+	if s.logger != nil {
+		s.logger.DebugContext(ctx, "device inventory page sources loaded",
+			"page_index", pageIndex, "page_size", pageSize, "inventory_count", len(tags),
+			"gateway_status_count", len(gwMap), "total_count", totalCount, "unassigned_only", unassignedOnly,
+			"availability", availability, "latency_ms", time.Since(started).Milliseconds(),
+			"request_id", reqID, "correlation_id", corrID)
 	}
 
 	now := time.Now().Unix()
@@ -752,6 +763,9 @@ func (s *deviceService) AuthorizeDeviceCommand(ctx context.Context, serial, acti
 			return nil, models.NewApiError(http.StatusBadGateway, "Bad Gateway", "OWPROV authorization decision does not match the requested device command")
 		}
 	}
+	s.logger.DebugContext(ctx, "device command authorization resolved",
+		"allowed", result.Allowed, "action", canonicalDeviceCommandAction(action),
+		"request_id", reqID, "correlation_id", corrID)
 	return result, nil
 }
 
@@ -820,6 +834,8 @@ func (s *deviceService) ExecuteDeviceCommand(ctx context.Context, serial, comman
 	if err := validateOWGWCommandResponse(result, norm, command); err != nil {
 		return nil, err
 	}
+	s.logger.DebugContext(ctx, "device command response validated",
+		"action", canonicalDeviceCommandAction(command), "request_id", reqID, "correlation_id", corrID)
 	return result, nil
 }
 

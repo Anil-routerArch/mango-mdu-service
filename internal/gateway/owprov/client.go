@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/httptrace"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -137,7 +138,7 @@ func (c *client) GetPolicy(ctx context.Context, id, token, reqID, corrID string)
 
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetPolicy")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV request failed",
@@ -209,7 +210,7 @@ func (c *client) GetRolesByPolicy(ctx context.Context, policyID, token, reqID, c
 
 		c.setHeaders(req, key, token, reqID, corrID)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetRolesByPolicy")
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("downstream OWPROV request failed",
@@ -279,7 +280,7 @@ func (c *client) GetEntities(ctx context.Context, token, reqID, corrID string) (
 
 		c.setHeaders(req, key, token, reqID, corrID)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetEntities")
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("downstream OWPROV request failed",
@@ -349,7 +350,7 @@ func (c *client) GetVenues(ctx context.Context, token, reqID, corrID string) ([]
 
 		c.setHeaders(req, key, token, reqID, corrID)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetVenues")
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("downstream OWPROV request failed",
@@ -423,7 +424,7 @@ func (c *client) GetInventory(ctx context.Context, token, reqID, corrID string, 
 
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventory")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV inventory request failed",
@@ -483,7 +484,7 @@ func (c *client) GetInventoryCount(ctx context.Context, token, reqID, corrID str
 
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventoryCount")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV inventory count request failed",
@@ -545,7 +546,7 @@ func (c *client) GetInventorySerials(ctx context.Context, token, reqID, corrID s
 
 		c.setHeaders(req, key, token, reqID, corrID)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventorySerials")
 		if err != nil {
 			if c.logger != nil {
 				c.logger.Error("downstream OWPROV inventory serials request failed",
@@ -626,7 +627,7 @@ func (c *client) GetInventoryItem(ctx context.Context, serial, token, reqID, cor
 
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetInventoryItem")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV inventory item request failed",
@@ -693,7 +694,7 @@ func (c *client) DeleteInventoryItem(ctx context.Context, serial, token, reqID, 
 
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "DeleteInventoryItem")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV delete inventory item request failed",
@@ -736,7 +737,7 @@ func (c *client) ApplyDeviceConfiguration(ctx context.Context, serial, token, re
 	}
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.applyHTTPClient.Do(req)
+	resp, err := httptrace.Do(c.applyHTTPClient, c.logger, req, "ApplyDeviceConfiguration")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV apply configuration request failed",
@@ -814,7 +815,7 @@ func (c *client) AuthorizeDeviceCommand(ctx context.Context, serial, action, tok
 	req.Header.Set("Content-Type", "application/json")
 	c.setHeaders(req, key, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "AuthorizeDeviceCommand")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWPROV authorization request failed",

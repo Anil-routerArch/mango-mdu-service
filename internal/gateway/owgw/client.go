@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/routerarchitects/mango-mdu-service/internal/gateway/httptrace"
 	"github.com/routerarchitects/mango-mdu-service/internal/models"
 	"github.com/routerarchitects/ra-common-mods/apperror"
 )
@@ -113,7 +114,7 @@ func (c *client) GetDevicesStatus(ctx context.Context, serialNumbers []string, t
 
 	c.setHeaders(req, token, reqID, corrID)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, "GetDevicesStatus")
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWGW request failed",
@@ -154,11 +155,11 @@ func (c *client) GetDevicesStatus(ctx context.Context, serialNumbers []string, t
 	return statusResp.DevicesWithStatus, nil
 }
 
-func (c *client) doJSONRequest(ctx context.Context, method, endpoint, token, reqID, corrID string) (json.RawMessage, error) {
-	return c.doJSONRequestWithBody(ctx, method, endpoint, nil, token, reqID, corrID)
+func (c *client) doJSONRequest(ctx context.Context, operation, method, endpoint, token, reqID, corrID string) (json.RawMessage, error) {
+	return c.doJSONRequestWithBody(ctx, operation, method, endpoint, nil, token, reqID, corrID)
 }
 
-func (c *client) doJSONRequestWithBody(ctx context.Context, method, endpoint string, bodyPayload []byte, token, reqID, corrID string) (json.RawMessage, error) {
+func (c *client) doJSONRequestWithBody(ctx context.Context, operation, method, endpoint string, bodyPayload []byte, token, reqID, corrID string) (json.RawMessage, error) {
 	var bodyReader io.Reader
 	if len(bodyPayload) > 0 {
 		bodyReader = bytes.NewReader(bodyPayload)
@@ -174,7 +175,7 @@ func (c *client) doJSONRequestWithBody(ctx context.Context, method, endpoint str
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httptrace.Do(c.httpClient, c.logger, req, operation)
 	if err != nil {
 		if c.logger != nil {
 			c.logger.Error("downstream OWGW request failed",
@@ -221,7 +222,7 @@ func (c *client) GetDevice(ctx context.Context, serial, token, reqID, corrID str
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s", baseURL, url.PathEscape(serial))
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetDevice", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // UpdateDevice updates device metadata or appends notes in OWGW.
@@ -231,7 +232,7 @@ func (c *client) UpdateDevice(ctx context.Context, serial string, body []byte, t
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s", baseURL, url.PathEscape(serial))
-	return c.doJSONRequestWithBody(ctx, http.MethodPut, endpoint, body, token, reqID, corrID)
+	return c.doJSONRequestWithBody(ctx, "UpdateDevice", http.MethodPut, endpoint, body, token, reqID, corrID)
 }
 
 // GetDeviceStatus retrieves device live status from OWGW.
@@ -241,7 +242,7 @@ func (c *client) GetDeviceStatus(ctx context.Context, serial, token, reqID, corr
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/status", baseURL, url.PathEscape(serial))
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetDeviceStatus", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // GetCapabilities retrieves device hardware/firmware capabilities from OWGW.
@@ -251,7 +252,7 @@ func (c *client) GetCapabilities(ctx context.Context, serial, token, reqID, corr
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/capabilities", baseURL, url.PathEscape(serial))
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetCapabilities", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // GetCommands retrieves commands history from OWGW.
@@ -261,7 +262,7 @@ func (c *client) GetCommands(ctx context.Context, queryParams url.Values, token,
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/commands?%s", baseURL, queryParams.Encode())
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetCommands", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // GetHealthChecks retrieves healthcheck history from OWGW.
@@ -271,7 +272,7 @@ func (c *client) GetHealthChecks(ctx context.Context, serial string, queryParams
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/healthchecks?%s", baseURL, url.PathEscape(serial), queryParams.Encode())
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetHealthChecks", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // GetLogs retrieves device logs from OWGW.
@@ -281,7 +282,7 @@ func (c *client) GetLogs(ctx context.Context, serial string, queryParams url.Val
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/logs?%s", baseURL, url.PathEscape(serial), queryParams.Encode())
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetLogs", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // GetStatistics retrieves device statistics from OWGW.
@@ -291,7 +292,7 @@ func (c *client) GetStatistics(ctx context.Context, serial string, queryParams u
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/statistics?%s", baseURL, url.PathEscape(serial), queryParams.Encode())
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetStatistics", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // ExecuteDeviceCommand sends a device action/command to OWGW: POST /api/v1/device/{serial}/{command}.
@@ -301,7 +302,7 @@ func (c *client) ExecuteDeviceCommand(ctx context.Context, serial, command strin
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/%s", baseURL, url.PathEscape(serial), url.PathEscape(command))
-	return c.doJSONRequestWithBody(ctx, http.MethodPost, endpoint, body, token, reqID, corrID)
+	return c.doJSONRequestWithBody(ctx, "ExecuteDeviceCommand", http.MethodPost, endpoint, body, token, reqID, corrID)
 }
 
 // GetDeviceRtty initiates or queries an RTTY session in OWGW: GET /api/v1/device/{serial}/rtty.
@@ -311,7 +312,7 @@ func (c *client) GetDeviceRtty(ctx context.Context, serial, token, reqID, corrID
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s/rtty", baseURL, url.PathEscape(serial))
-	return c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	return c.doJSONRequest(ctx, "GetDeviceRtty", http.MethodGet, endpoint, token, reqID, corrID)
 }
 
 // DeleteDevice deletes a device from OWGW: DELETE /api/v1/device/{serial}.
@@ -321,7 +322,7 @@ func (c *client) DeleteDevice(ctx context.Context, serial, token, reqID, corrID 
 		return err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/device/%s", baseURL, url.PathEscape(serial))
-	_, err = c.doJSONRequest(ctx, http.MethodDelete, endpoint, token, reqID, corrID)
+	_, err = c.doJSONRequest(ctx, "DeleteDevice", http.MethodDelete, endpoint, token, reqID, corrID)
 	return err
 }
 
@@ -335,7 +336,7 @@ func (c *client) GetBlacklist(ctx context.Context, limit, offset int, token, req
 		limit = 500
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/blacklist?limit=%d&offset=%d", baseURL, limit, offset)
-	raw, err := c.doJSONRequest(ctx, http.MethodGet, endpoint, token, reqID, corrID)
+	raw, err := c.doJSONRequest(ctx, "GetBlacklist", http.MethodGet, endpoint, token, reqID, corrID)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +356,7 @@ func (c *client) AddBlacklistDevice(ctx context.Context, serial string, body []b
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/blacklist/%s", baseURL, url.PathEscape(serial))
-	return c.doJSONRequestWithBody(ctx, http.MethodPost, endpoint, body, token, reqID, corrID)
+	return c.doJSONRequestWithBody(ctx, "AddBlacklistDevice", http.MethodPost, endpoint, body, token, reqID, corrID)
 }
 
 // DeleteBlacklistDevice deletes a device from OWGW blacklist: DELETE /api/v1/blacklist/{serial}.
@@ -365,7 +366,7 @@ func (c *client) DeleteBlacklistDevice(ctx context.Context, serial, token, reqID
 		return err
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/blacklist/%s", baseURL, url.PathEscape(serial))
-	_, err = c.doJSONRequest(ctx, http.MethodDelete, endpoint, token, reqID, corrID)
+	_, err = c.doJSONRequest(ctx, "DeleteBlacklistDevice", http.MethodDelete, endpoint, token, reqID, corrID)
 	return err
 }
 

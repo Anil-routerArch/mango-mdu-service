@@ -152,7 +152,7 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		Timeout:                   60 * time.Second,
 		ApplyTimeout:              120 * time.Second,
 		TLSConfig:                 tlsConfig,
-		Logger:                    rootLog,
+		Logger:                    logger.Subsystem("owprov"),
 	})
 
 	owsecClient := owsec.NewClient(owsec.Config{
@@ -166,7 +166,7 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		},
 		InternalName: instanceInternalName,
 		TLSConfig:    tlsConfig,
-		Logger:       rootLog,
+		Logger:       logger.Subsystem("owsec"),
 	})
 
 	owgwClient := owgw.NewClient(owgw.Config{
@@ -180,27 +180,31 @@ func New(ctx context.Context, cfg *config.Config, rootLog *slog.Logger) (*App, e
 		},
 		Timeout:   120 * time.Second,
 		TLSConfig: tlsConfig,
-		Logger:    rootLog,
+		Logger:    logger.Subsystem("owgw"),
 	})
 
-	policyService := services.NewPolicyService(owprovClient, owsecClient)
-	policyHandler := handlers.NewPolicyHandler(policyService, rootLog)
+	policyLog := logger.Subsystem("policy")
+	policyService := services.NewPolicyService(owprovClient, owsecClient, policyLog)
+	policyHandler := handlers.NewPolicyHandler(policyService, policyLog)
 
+	deviceLog := logger.Subsystem("device")
+	propertyLog := logger.Subsystem("property")
 	propertyService := services.NewPropertyServiceWithConfig(
 		owprovClient,
 		owgwClient,
 		services.PropertyServiceConfig{StatusCacheShards: cfg.Property.StatusCacheShards},
-		rootLog,
+		propertyLog,
 	)
-	deviceService := services.NewDeviceServiceWithAvailability(owprovClient, owgwClient, propertyService, rootLog)
-	deviceHandler := handlers.NewDeviceHandler(deviceService, rootLog)
-	propertyHandler := handlers.NewPropertyHandler(propertyService, rootLog)
-	dashboardService, err := services.NewDashboardService(propertyService)
+	deviceService := services.NewDeviceServiceWithAvailability(owprovClient, owgwClient, propertyService, deviceLog)
+	deviceHandler := handlers.NewDeviceHandler(deviceService, deviceLog)
+	propertyHandler := handlers.NewPropertyHandler(propertyService, propertyLog)
+	dashboardLog := logger.Subsystem("dashboard")
+	dashboardService, err := services.NewDashboardService(propertyService, dashboardLog)
 	if err != nil {
 		database.Close()
 		return nil, fmt.Errorf("failed to initialize Dashboard service: %w", err)
 	}
-	dashboardHandler := handlers.NewDashboardHandler(dashboardService, rootLog)
+	dashboardHandler := handlers.NewDashboardHandler(dashboardService, dashboardLog)
 
 	// 7. Initialize Realtime Event Hub and Kafka Consumer
 	hub := events.NewHub(owprovClient, logger.Subsystem("event-hub"))
